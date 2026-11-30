@@ -125,7 +125,8 @@ class TestExact:
         job, *_ = exact_job(offsets=(0.0, 0.0, 0.0))
         job['options'] = {'clock': 'fixed'}
         result = solve(job)
-        assert all(observer['clock'] == {'model': 'fixed', 'offset': 0.0, 'sigma': 0.0} for observer in result['observers'])
+        assert all((observer['clock']['model'], observer['clock']['offset'], observer['clock']['sigma']) == ('fixed', 0.0, 0.0)
+                   for observer in result['observers'])
         assert result['speed']['value'] == pytest.approx(30e3, rel=1e-7)
 
     def test_resampling_follows_the_model(self):
@@ -170,8 +171,8 @@ class TestClocks:
         # The clock gains `rate` a second, so it is corrected by losing as much
         assert clocks['S1']['rate'] == pytest.approx(-2e-3 / (1 + 2e-3), abs=1e-7)
         assert clocks['S2']['rate'] == pytest.approx(1e-3 / (1 - 1e-3), abs=1e-7)
-        assert clocks['S0'] == {'model': 'drift', 'offset': 0.0, 'sigma': 0.0, 'rate': 0.0, 'rate_sigma': 0.0,
-                                'at': clocks['S0']['at']}
+        assert {key: clocks['S0'][key] for key in ('model', 'offset', 'sigma', 'rate', 'rate_sigma')} == {
+            'model': 'drift', 'offset': 0.0, 'sigma': 0.0, 'rate': 0.0, 'rate_sigma': 0.0}
         for observer in result['observers']:
             for point in observer['points']:
                 second = (datetime.datetime.fromisoformat(point['corrected_time']) - EPOCH).total_seconds()
@@ -201,6 +202,40 @@ class TestClocks:
         for observer in job['observers']:
             observer['time_sigma'] = 0.005
         assert solve(job)['speed']['sigma'] > 3 * steady
+
+    def test_jitter_is_estimated_where_it_is_not_given(self):
+        # A hundred frames a second, so that each estimate has some eighty points behind it: with
+        # twenty, the scatter of one estimate alone is a sixth of it
+        job, *_ = exact_job(fps=(100.0, 100.0, 100.0))
+        rng = np.random.default_rng(1)
+        for observer in job['observers']:
+            observer['sigma'] = 0.001
+            for point in observer['points']:
+                stamp = datetime.datetime.fromisoformat(point['time'])
+                point['time'] = (stamp + datetime.timedelta(seconds=float(rng.normal(0, 0.004)))).isoformat()
+                point['sigma'] = 0.001
+        result = solve(job)
+        for observer in result['observers']:
+            assert observer['clock']['jitter_estimated']
+            assert observer['clock']['jitter'] == pytest.approx(0.004, rel=0.25)
+
+    def test_exact_stamps_are_estimated_as_none(self):
+        result = solve(exact_job()[0])
+        assert all(observer['clock']['jitter'] < 1e-6 for observer in result['observers'])
+
+    def test_jitter_none_takes_the_stamps_as_exact(self):
+        job, *_ = exact_job()
+        job['options']['jitter'] = 'none'
+        result = solve(job)
+        assert all(observer['clock']['jitter'] == 0.0 and not observer['clock']['jitter_estimated']
+                   for observer in result['observers'])
+
+    def test_a_given_jitter_is_used_as_given(self):
+        job, *_ = exact_job()
+        job['observers'][1]['time_sigma'] = 0.003
+        result = solve(job)
+        clock = next(o['clock'] for o in result['observers'] if o['id'] == 'S1')
+        assert (clock['jitter'], clock['jitter_estimated']) == (0.003, False)
 
     def test_a_negative_timestamp_sigma_is_refused(self):
         job, *_ = exact_job()

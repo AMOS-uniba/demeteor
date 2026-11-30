@@ -9,7 +9,7 @@ nothing in them is a numpy type, so `yaml.safe_dump` takes them as they are.
           - id:                 anything, as a string; the AMOS server sends the sighting's id
             location:           latitude, longitude [deg], height [m] above the WGS84 ellipsoid
             sigma:              optional, 1σ of every point of this observer [deg]
-            time_sigma:         optional, 1σ of each frame's own timestamp [s], 0 if left out
+            time_sigma:         optional, 1σ of each frame's own timestamp [s]; estimated if left out
             points:             two or more, in any order
               - time:           ISO 8601 with its zone (UTC); microseconds are kept
                 altitude:       [deg], geometric (no refraction)
@@ -23,6 +23,8 @@ nothing in them is a numpy type, so `yaml.safe_dump` takes them as they are.
                                 rate, a clock that runs linearly but too fast or slow), or 'fixed'
             reference:          the id whose clock is held, by default the one with the most points
             loss:               'linear' (least squares) or 'soft_l1' (robust), for the geometry
+            jitter:             'estimate' (default) each observer's time_sigma where it is not given,
+                                from the scatter along the track, or 'none' (timestamps exact)
             refraction:         optional: the altitudes are apparent, refracted by an atmosphere of
                                 pressure [hPa], temperature [C], humidity [0-1] and wavelength [um],
                                 and the solver takes the refraction out. Absent, they are geometric.
@@ -37,7 +39,9 @@ within a few per cent of itself.
 `time_sigma` is for timestamps that no clock model can fix: a frame stamped a few milliseconds off on
 its own, as a frame grabber or a busy computer will. A millisecond is 30 m along a meteor at 30 km/s,
 which is as much as a tenth of a degree on the sky at 100 km, so it weighs a point's distance along
-the line as the noise on the sky weighs its direction.
+the line as the noise on the sky weighs its direction. Nobody knows it for a station, so by default
+it is estimated: jitter scatters the points along the track and not across it, where the noise on
+the sky does both, and what is left along the track over what that noise explains is the jitter.
 
 `sigma` is what makes the residuals and the covariance mean something: each angular residual is
 divided by it, so a camera with a poor plate counts for less than a good one, and χ² is a test of the
@@ -57,6 +61,7 @@ RESULT_FORMAT = 'amos-trajectory/1'
 
 MODELS = ('linear',)
 CLOCKS = ('offset', 'drift', 'fixed')
+JITTERS = ('estimate', 'none')
 LOSSES = ('linear', 'soft_l1')
 
 try:
@@ -86,7 +91,7 @@ class Observer:
     azimuth: np.ndarray                     # [deg]
     magnitude: np.ndarray                   # apparent; NaN where not given
     sigma: np.ndarray                       # [deg]; NaN where not given
-    time_sigma: np.ndarray                  # [s]; 0 where not given
+    time_sigma: np.ndarray                  # [s]; NaN where not given
 
 
 @dataclasses.dataclass
@@ -119,6 +124,7 @@ class Job:
     loss: str
     epoch: datetime.datetime                # the earliest reported time
     refraction: Refraction | None = None
+    jitter: str = 'estimate'
 
     def seconds(self, observer: Observer) -> np.ndarray:
         """ An observer's reported times as seconds after the epoch. """
@@ -171,7 +177,9 @@ def _observer(data, index: int) -> Observer:
     observer_sigma = data.get('sigma')
     if observer_sigma is not None:
         observer_sigma = _number(observer_sigma, f"{what}'s sigma")
-    observer_time_sigma = _number(data.get('time_sigma', 0.0), f"{what}'s time_sigma")
+    observer_time_sigma = data.get('time_sigma')
+    if observer_time_sigma is not None:
+        observer_time_sigma = _number(observer_time_sigma, f"{what}'s time_sigma")
 
     points = data.get('points')
     if not isinstance(points, list) or len(points) < 2:
@@ -193,7 +201,9 @@ def _observer(data, index: int) -> Observer:
             raise JobError(f"{where}'s altitude {altitude[-1]} is outside -90 to 90")
         if sigma[-1] <= 0:
             raise JobError(f"{where}'s sigma {sigma[-1]} is not positive")
-        time_sigma.append(_number(point.get('time_sigma', observer_time_sigma), f"{where}'s time_sigma"))
+        point_time_sigma = point.get('time_sigma', observer_time_sigma)
+        time_sigma.append(math.nan if point_time_sigma is None
+                          else _number(point_time_sigma, f"{where}'s time_sigma"))
         if time_sigma[-1] < 0:
             raise JobError(f"{where}'s time_sigma {time_sigma[-1]} is negative")
 
@@ -236,6 +246,9 @@ def read_job(document: dict) -> Job:
     if any(sigmas) and not all(sigmas):
         raise JobError("Some points have a sigma and some do not: give it for all of them or for none")
 
+    jitter = options.get('jitter', 'estimate')
+    if jitter not in JITTERS:
+        raise JobError(f"Unknown jitter {jitter!r}; known: {', '.join(JITTERS)}")
     refraction = options.get('refraction')
     if refraction is not None:
         if not isinstance(refraction, dict) or 'pressure' not in refraction:
@@ -247,7 +260,7 @@ def read_job(document: dict) -> Job:
             raise JobError(f"Unknown refraction keys {sorted(set(options['refraction']) - {'pressure', 'temperature', 'humidity', 'wavelength'})}")
 
     epoch = min(time for observer in observers for time in observer.times)
-    return Job(observers, model, clock, str(reference), loss, epoch, refraction)
+    return Job(observers, model, clock, str(reference), loss, epoch, refraction, jitter)
 
 
 def iso(time: datetime.datetime) -> str:

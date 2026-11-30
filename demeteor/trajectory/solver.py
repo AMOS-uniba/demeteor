@@ -231,7 +231,7 @@ def _timing(job: Job, sights: _Sights, along, range_, sine, speed=None):
     design = np.column_stack(columns)
     uncertainty = range_ * sights.sigma / sine
     if speed is not None:
-        uncertainty = np.hypot(uncertainty, abs(speed) * sights.time_sigma)
+        uncertainty = np.hypot(uncertainty, abs(speed) * np.nan_to_num(sights.time_sigma))
     weight = 1 / uncertainty
     solution, *_ = np.linalg.lstsq(design * weight[:, None], along * weight, rcond=None)
     residual = along - design @ solution
@@ -246,6 +246,75 @@ def _timing(job: Job, sights: _Sights, along, range_, sine, speed=None):
     except np.linalg.LinAlgError:
         raise SolveError("The timing is singular: the clocks and the speed cannot be told apart") from None
     return solution, covariance, owner, residual, chi2, dof
+
+
+def _deming(job: Job, sights: _Sights, along, range_, sine, start):
+    """
+    The timing again, with the timestamps' own errors in it, and those errors estimated.
+
+    A frame is exposed on its camera's grid and stamped with an error of its own, so it is the time,
+    the regressor, that is noisy. Least squares with the speed held in the weights then flattens the
+    slope -- by v σ_t² / var(t), a quarter of a sigma at 5 ms -- and the fit that does not is Deming's:
+    each residual over sqrt(σ_s² + v² σ_t²) with v free in it. σ_s is the sky noise along the track,
+    range σ / sin(angle to the line); σ_t is the observer's jitter.
+
+    Where a point's time_sigma was not given and jitter is 'estimate', each observer's is the scatter
+    along the track that the sky noise does not explain, by moments, alternated with the fit until
+    neither moves. Returns what _timing does, and the jitter used for every point.
+    """
+    solution, _, owner, *_ = start
+    spatial = range_ * sights.sigma / sine
+    given = np.isfinite(sights.time_sigma)
+    jitter = np.where(given, sights.time_sigma, 0.0)
+    estimate = job.jitter == 'estimate' and not np.all(given)
+    design = _design(job, sights, owner)
+
+    def fit(beta, jitter):
+        def residuals(b):
+            return (along - design @ b) / np.sqrt(spatial ** 2 + (b[1] * jitter) ** 2)
+        result = sp.optimize.least_squares(residuals, beta, method='lm', xtol=1e-13, ftol=1e-13, gtol=1e-13)
+        return result.x, result
+
+    beta, result = fit(solution, jitter)
+    # Residuals spread less than the noise by the parameters the fit spends on them
+    spent = len(along) / max(len(along) - design.shape[1], 1)
+    for _ in range(50):
+        if not estimate:
+            break
+        residual = along - design @ beta
+        updated = jitter.copy()
+        for k in range(len(job.observers)):
+            mine = (sights.observer == k) & ~given
+            if np.count_nonzero(mine) < 4:
+                continue
+            excess = np.mean(spent * residual[mine] ** 2 - spatial[mine] ** 2)
+            updated[mine] = math.sqrt(max(excess, 0.0)) / abs(beta[1])
+        moved = np.max(np.abs(updated - jitter))
+        jitter = updated
+        beta, result = fit(beta, jitter)
+        if moved < 1e-7:
+            break
+
+    residual = along - design @ beta
+    chi2 = float(np.sum(result.fun ** 2))
+    dof = len(along) - design.shape[1]
+    variance = 1.0 if job.sigma_given else chi2 / dof
+    try:
+        covariance = np.linalg.inv(result.jac.T @ result.jac) * variance
+    except np.linalg.LinAlgError:
+        raise SolveError("The timing is singular: the clocks and the speed cannot be told apart") from None
+    return beta, covariance, owner, residual, chi2, dof, jitter
+
+
+def _design(job: Job, sights: _Sights, owner):
+    """ The timing's design matrix for the columns `owner` names, as _timing builds it. """
+    columns = [np.ones_like(sights.second), sights.second]
+    for index, (_, rate_column) in owner.items():
+        mine = (sights.observer == index).astype(float)
+        columns.append(mine)
+        if rate_column is not None:
+            columns.append(mine * (sights.second - sights.centre[index]))
+    return np.column_stack(columns)
 
 
 def _radiant(direction, covariance, epoch: datetime.datetime) -> dict:
@@ -307,13 +376,12 @@ def solve(document: dict) -> dict:
         orientation = -1.0
         direction, along = -direction, -along
         solution, covariance, owner, residual, chi2_timing, dof_timing = _timing(job, sights, along, range_, sine)
-    # A timestamp's own sigma weighs by the speed, which the first pass gives; a second settles it
-    speed = None
-    if np.any(sights.time_sigma > 0):
-        for _ in range(2):
-            speed = solution[1]
-            solution, covariance, owner, residual, chi2_timing, dof_timing = _timing(
-                job, sights, along, range_, sine, speed)
+    # The timestamps' own errors, given or estimated, and the fit that is not biased by them
+    start = (solution, covariance, owner, residual, chi2_timing, dof_timing)
+    solution, covariance, owner, residual, chi2_timing, dof_timing, jitter = _deming(
+        job, sights, along, range_, sine, start)
+    sights.time_sigma = jitter
+    speed = solution[1]
 
     # The timing is solved on the fitted line, and the line is uncertain too: every observer's
     # distances along it shift with it, nearly by a constant each, which is just what an offset
@@ -379,7 +447,10 @@ def solve(document: dict) -> dict:
             points.append(entry)
         observers.append({
             'id': observer.id,
-            'clock': {'model': job.clock, 'offset': float(offsets[k]), 'sigma': float(offset_sigmas[k])}
+            'clock': {'model': job.clock, 'offset': float(offsets[k]), 'sigma': float(offset_sigmas[k]),
+                      'jitter': float(np.max(jitter[mine])) if len(mine) else 0.0,
+                      'jitter_estimated': bool(job.jitter == 'estimate'
+                                               and not np.all(np.isfinite(job.observers[k].time_sigma)))}
                      | ({'rate': float(rates[k]), 'rate_sigma': float(rate_sigmas[k]),
                          'at': iso(job.epoch + datetime.timedelta(seconds=float(sights.centre[k])))}
                         if job.clock == 'drift' else {}),
