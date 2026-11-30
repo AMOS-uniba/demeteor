@@ -1,0 +1,270 @@
+"""
+demeteor.trajectory.solve: lines of sight in, a line, a speed and the clocks' offsets out.
+
+Hand-built cases check the geometry exactly; the fixtures in data/, made by vamos, check what comes
+out of noisy, realistic data against the truth they were made from.
+"""
+import copy
+import datetime
+import math
+import pathlib
+import time
+
+import numpy as np
+import pytest
+import yaml
+from astropy import units as u
+from astropy.coordinates import ITRS, AltAz, CartesianRepresentation, EarthLocation
+from astropy.time import Time
+
+from demeteor.trajectory import JobError, SolveError, resample, solve
+from demeteor.trajectory.geodesy import ecef, enu, geodetic, line_of_sight
+from demeteor.trajectory.solver import _radiant
+
+DATA = pathlib.Path(__file__).parent / 'data'
+EPOCH = datetime.datetime(2025, 10, 1, 20, 20, 20, tzinfo=datetime.UTC)
+
+AGO = (48.372763, 17.273933, 580.0)
+ARBO = (48.323447, 18.368468, 244.0)
+KNM = (49.307336, 18.765383, 459.61)
+
+
+def load(name):
+    return yaml.safe_load((DATA / f'{name}-job.yaml').read_text()), yaml.safe_load((DATA / f'{name}-truth.yaml').read_text())
+
+
+def vector(mapping):
+    return np.array([mapping[axis] for axis in 'xyz'])
+
+
+def angle(a, b):
+    return math.degrees(math.acos(np.clip(a @ b / np.linalg.norm(a) / np.linalg.norm(b), -1, 1)))
+
+
+def exact_job(sites=(AGO, ARBO, KNM), offsets=(0.0, 0.4, -0.25), fps=(20.0, 25.0, 30.0), sigma=0.02):
+    """
+    A straight meteor at 30 km/s seen without noise: each site's lines of sight point exactly at it,
+    on the site's own frame grid, with its clock off by its offset.
+    """
+    start = ecef(48.6, 17.9, 105e3)
+    velocity = 30e3 * np.array([-0.2, 0.9, -0.38]) / np.linalg.norm([-0.2, 0.9, -0.38])
+    observers = []
+    for index, (site, offset, rate) in enumerate(zip(sites, offsets, fps, strict=True)):
+        origin = ecef(*site)
+        rows = enu(site[0], site[1])
+        points = []
+        for second in np.arange(0.013 * index, 0.8, 1 / rate):
+            local = rows @ (start + velocity * second - origin)
+            altitude = math.degrees(math.atan2(local[2], math.hypot(local[0], local[1])))
+            azimuth = math.degrees(math.atan2(local[0], local[1])) % 360
+            reported = EPOCH + datetime.timedelta(seconds=second - offset)
+            points.append({'time': reported.isoformat(), 'altitude': altitude, 'azimuth': azimuth, 'sigma': sigma})
+        observers.append({'id': f'S{index}', 'location': dict(zip(('latitude', 'longitude', 'height'), site, strict=True)),
+                          'points': points})
+    # S0's clock is the true one, so hold it: by default the reference is whoever has the most points
+    return {'format': 'amos-trajectory-job/1', 'observers': observers, 'options': {'reference': 'S0'}}, start, velocity
+
+
+class TestGeodesy:
+    def test_geodetic_is_the_inverse_of_ecef(self):
+        latitude, longitude, height = geodetic(ecef(np.array([48.4, -30.2, 89.9]), np.array([17.3, -70.7, 0.0]),
+                                                    np.array([130e3, 80e3, 0.0])))
+        np.testing.assert_allclose(latitude, [48.4, -30.2, 89.9], atol=1e-9)
+        np.testing.assert_allclose(height, [130e3, 80e3, 0.0], atol=1e-4)
+
+    def test_ecef_is_astropys(self):
+        location = EarthLocation.from_geodetic(17.273933 * u.deg, 48.372763 * u.deg, 580 * u.m)
+        np.testing.assert_allclose(ecef(*AGO), [location.x.to_value(u.m), location.y.to_value(u.m),
+                                                location.z.to_value(u.m)], atol=1e-6)
+
+    def test_a_line_of_sight_is_where_astropy_sees_the_point(self):
+        # Through astropy's frames, not this module's: topocentric ITRS to AltAz
+        location = EarthLocation.from_geodetic(AGO[1] * u.deg, AGO[0] * u.deg, AGO[2] * u.m)
+        offset = np.array([30e3, -20e3, 90e3])
+        seen = ITRS(CartesianRepresentation(offset * u.m), obstime=Time(EPOCH), location=location).transform_to(
+            AltAz(obstime=Time(EPOCH), location=location))
+        sight = line_of_sight(AGO[0], AGO[1], seen.alt.to_value(u.deg), seen.az.to_value(u.deg))
+        assert angle(sight, offset) < 1e-7
+
+
+class TestExact:
+    def test_the_line_speed_and_offsets_come_back(self):
+        job, start, velocity = exact_job()
+        result = solve(job)
+        assert angle(vector(result['model']['line']['direction']), velocity) < 1e-7
+        assert result['speed']['value'] == pytest.approx(30e3, rel=1e-7)
+        offsets = {observer['id']: observer['clock']['offset'] for observer in result['observers']}
+        assert offsets == pytest.approx({'S0': 0.0, 'S1': 0.4, 'S2': -0.25}, abs=1e-7)
+        assert result['residuals']['rms_angle'] < 1e-8
+
+    def test_the_points_are_on_the_meteor(self):
+        job, start, velocity = exact_job()
+        result = solve(job)
+        for observer in result['observers']:
+            for point in observer['points']:
+                second = (datetime.datetime.fromisoformat(point['corrected_time']) - EPOCH).total_seconds()
+                np.testing.assert_allclose(vector(point), start + velocity * second, atol=1e-3)
+
+    def test_the_radiant_is_where_it_came_from(self):
+        job, start, velocity = exact_job()
+        assert angle(vector(solve(job)['radiant']['itrs']), -velocity) < 1e-7
+
+    def test_the_order_of_points_and_observers_does_not_matter(self):
+        job, *_ = exact_job()
+        shuffled = copy.deepcopy(job)
+        shuffled['observers'].reverse()
+        for observer in shuffled['observers']:
+            observer['points'].reverse()
+        a, b = solve(job), solve(shuffled)
+        assert a['speed']['value'] == pytest.approx(b['speed']['value'], rel=1e-9)
+        assert angle(vector(a['radiant']['itrs']), vector(b['radiant']['itrs'])) < 1e-8
+
+    def test_a_fixed_clock_fits_no_offsets(self):
+        job, *_ = exact_job(offsets=(0.0, 0.0, 0.0))
+        job['options'] = {'clock': 'fixed'}
+        result = solve(job)
+        assert all(observer['clock'] == {'model': 'fixed', 'offset': 0.0, 'sigma': 0.0} for observer in result['observers'])
+        assert result['speed']['value'] == pytest.approx(30e3, rel=1e-7)
+
+    def test_resampling_follows_the_model(self):
+        job, start, velocity = exact_job()
+        result = solve(job)
+        # Seconds after the result's epoch, the earliest reported time, on the reference's clock
+        lead = (EPOCH - datetime.datetime.fromisoformat(result['epoch'])).total_seconds()
+        np.testing.assert_allclose(resample(result, [lead, lead + 0.5]), [start, start + 0.5 * velocity], atol=1e-2)
+
+    def test_the_result_is_plain_yaml(self):
+        result = solve(exact_job()[0])
+        assert yaml.safe_load(yaml.safe_dump(result)) == result
+
+    def test_absolute_magnitude_is_at_100_km(self):
+        job, *_ = exact_job()
+        for point in job['observers'][0]['points']:
+            point['magnitude'] = 2.0
+        observer = solve(job)['observers'][0]
+        point = observer['points'][0]
+        assert point['absolute_magnitude'] == pytest.approx(2.0 - 5 * math.log10(point['range'] / 100e3))
+
+    def test_the_radiant_rotation_is_a_rotation(self):
+        # No aberration sneaking in through astropy: a direction is a direction at any distance
+        direction = np.array([0.3, -0.9, 0.3]) / np.linalg.norm([0.3, -0.9, 0.3])
+        radiant = _radiant(direction, np.zeros((3, 3)), EPOCH)
+        itrs = ITRS(CartesianRepresentation(-direction * 1e12 * u.m), obstime=Time(EPOCH))
+        from astropy.coordinates import GCRS
+        far = itrs.transform_to(GCRS(obstime=Time(EPOCH))).spherical
+        assert radiant['right_ascension'] == pytest.approx(far.lon.to_value(u.deg), abs=1e-6)
+        assert radiant['declination'] == pytest.approx(far.lat.to_value(u.deg), abs=1e-6)
+
+
+class TestFixtures:
+    """ Noisy data, from vamos. Pulls within a few sigma; a sharper test of the sigmas is vamos's. """
+
+    def test_a_straight_meteor(self):
+        job, truth = load('linear')
+        result = solve(job)
+        assert abs(result['speed']['value'] - truth['speed']) < 4 * result['speed']['sigma']
+        off = angle(vector(result['radiant']['itrs']), vector(truth['radiant']))
+        assert off < 4 * result['radiant']['sigma_on_sky']
+        truths = {observer['id']: observer['clock_offset'] for observer in truth['observers']}
+        reference = truths[result['reference']]
+        for observer in result['observers']:
+            expected = truths[observer['id']] - reference
+            assert abs(observer['clock']['offset'] - expected) < max(5 * observer['clock']['sigma'], 1e-3)
+        residuals = result['residuals']
+        assert 0.6 < residuals['chi2_geometry'] / residuals['dof_geometry'] < 1.5
+        assert result['residuals']['rms_angle'] == pytest.approx(0.02, rel=0.3)
+
+    def test_the_heights_are_where_it_flew(self):
+        job, truth = load('linear')
+        result = solve(job)
+        heights = [point['height'] for observer in truth['observers'] for point in observer['points']]
+        assert min(heights) - 500 < result['end']['height'] < result['begin']['height'] < max(heights) + 500
+
+    def test_a_decelerating_meteor_gets_a_speed_between_its_first_and_last(self):
+        job, truth = load('ablation')
+        result = solve(job)
+        # The geometry needs no speed, so the radiant is still good; the constant speed is an average
+        assert angle(vector(result['radiant']['itrs']), vector(truth['radiant'])) < 0.2
+        assert 0.8 * truth['speed'] < result['speed']['value'] < 1.0 * truth['speed']
+
+    def test_without_sigma_it_is_estimated(self):
+        job, truth = load('linear')
+        for observer in job['observers']:
+            for point in observer['points']:
+                del point['sigma']
+        result = solve(job)
+        assert result['residuals']['sigma_estimated']
+        assert math.degrees(result['residuals']['sigma_scale']) == pytest.approx(0.02, rel=0.3)
+        assert any('No sigma' in warning for warning in result['warnings'])
+        assert abs(result['speed']['value'] - truth['speed']) < 4 * result['speed']['sigma']
+
+    def test_it_is_fast_enough_to_solve_while_a_page_waits(self):
+        job, _ = load('ablation')
+        points = sum(len(observer['points']) for observer in job['observers'])
+        started = time.perf_counter()
+        solve(job)
+        elapsed = time.perf_counter() - started
+        assert points > 150
+        assert elapsed < 2.0, f"{points} points took {elapsed:.2f} s"
+
+
+class TestRefusals:
+    def test_not_a_job(self):
+        with pytest.raises(JobError, match='Not a amos-trajectory-job/1'):
+            solve({'format': 'amos-reduction/1'})
+
+    def test_one_observer(self):
+        job, *_ = exact_job()
+        job['observers'] = job['observers'][:1]
+        with pytest.raises(JobError, match='1 observers'):
+            solve(job)
+
+    def test_one_point(self):
+        job, *_ = exact_job()
+        job['observers'][1]['points'] = job['observers'][1]['points'][:1]
+        with pytest.raises(JobError, match='1 points'):
+            solve(job)
+
+    def test_a_time_without_a_zone(self):
+        job, *_ = exact_job()
+        job['observers'][0]['points'][0]['time'] = '2025-10-01T20:20:20'
+        with pytest.raises(JobError, match='no time zone'):
+            solve(job)
+
+    def test_a_reading_that_is_not_a_number(self):
+        job, *_ = exact_job()
+        job['observers'][0]['points'][3]['altitude'] = float('nan')
+        with pytest.raises(JobError, match='not finite'):
+            solve(job)
+
+    def test_sigma_for_some_and_not_others(self):
+        job, *_ = exact_job()
+        del job['observers'][0]['points'][0]['sigma']
+        with pytest.raises(JobError, match='for all of them or for none'):
+            solve(job)
+
+    def test_an_unknown_reference(self):
+        job, *_ = exact_job()
+        job['options'] = {'reference': 'XYZ'}
+        with pytest.raises(JobError, match='reference'):
+            solve(job)
+
+    def test_observers_that_see_it_in_one_plane(self):
+        # Both stations in the plane through the geocentre and the meteor's line: each sees the
+        # meteor in that same plane, and two identical planes cross nowhere in particular
+        start, end = ecef(48.0, 17.0, 100e3), ecef(48.5, 19.0, 90e3)
+        observers = []
+        for index, fraction in enumerate((0.3, 0.7)):
+            inside = fraction * start + (1 - fraction) * end
+            site = geodetic(inside / np.linalg.norm(inside) * 6366e3)
+            origin, rows = ecef(*site), enu(site[0], site[1])
+            points = []
+            for step in np.linspace(0, 1, 10):
+                local = rows @ (start + step * (end - start) - origin)
+                points.append({'time': (EPOCH + datetime.timedelta(seconds=float(step))).isoformat(),
+                               'altitude': math.degrees(math.atan2(local[2], math.hypot(local[0], local[1]))),
+                               'azimuth': math.degrees(math.atan2(local[0], local[1])) % 360})
+            observers.append({'id': str(index), 'points': points,
+                              'location': {'latitude': float(site[0]), 'longitude': float(site[1]), 'height': float(site[2])}})
+        with pytest.raises(SolveError, match='same plane'):
+            solve({'format': 'amos-trajectory-job/1', 'observers': observers})
