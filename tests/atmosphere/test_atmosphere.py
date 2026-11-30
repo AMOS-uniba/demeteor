@@ -7,7 +7,7 @@ import numpy as np
 from astropy import units as u
 from astropy.coordinates import Angle
 
-from demeteor.physics.atmosphere import AirMass, AirDensity
+from demeteor.physics.atmosphere import AirMass, AirDensity, us1976_density
 
 
 class TestAtmosphere:
@@ -232,3 +232,49 @@ class TestAtmosphere:
 #   #          a = self.el + self.pure1
 #
 #
+
+
+class TestUS1976:
+    """
+    Against "Tables of the U.S. Standard Atmosphere, 1976" (pdas.com/bigtables.html, Table 1), which
+    reproduces Part 4 of the standard. Below 85 km the density is computed from the standard's
+    definition, so these are a check of that computation against the published numbers; above, it
+    is the table itself, so they check the interpolation lands on its rows.
+    """
+    PUBLISHED = [
+        (0, 1.2250), (20, 8.8910e-2), (50, 1.0269e-3), (55, 5.6810e-4), (60, 3.0968e-4),
+        (65, 1.6321e-4), (70, 8.2829e-5), (75, 3.9921e-5), (80, 1.8458e-5),
+    ]
+
+    @pytest.mark.parametrize('km, density', PUBLISHED)
+    def test_the_computed_part_is_the_published_one(self, km, density):
+        assert us1976_density(km * 1000.0) == pytest.approx(density, rel=1e-4)
+
+    @pytest.mark.parametrize('km, density', [(85, 8.2195e-6), (100, 5.6044e-7), (120, 2.2199e-8),
+                                             (200, 2.5407e-10), (1000, 3.5611e-15)])
+    def test_the_table_rows(self, km, density):
+        assert us1976_density(km * 1000.0) == pytest.approx(density, rel=1e-9)
+
+    def test_the_handover_at_85_km_is_continuous(self):
+        below, above = us1976_density(84999.999), us1976_density(85000.0)
+        assert below == pytest.approx(above, rel=5e-4)
+
+    def test_it_falls_with_height_everywhere(self):
+        heights = np.linspace(-1000.0, 1200e3, 50000)
+        assert np.all(np.diff(us1976_density(heights)) < 0)
+
+    def test_between_rows_it_is_log_linear(self):
+        middle = us1976_density(102500.0)
+        assert middle == pytest.approx(np.sqrt(5.6044e-7 * 2.3325e-7), rel=1e-9)
+
+    def test_a_scalar_in_is_a_float_out_and_an_array_an_array(self):
+        assert isinstance(us1976_density(100e3), float)
+        assert us1976_density(np.array([90e3, 100e3])).shape == (2,)
+
+    def test_with_units(self):
+        density = AirDensity.us1976(100 * u.km)
+        assert density.unit == u.kg / u.m**3
+        assert density.value == pytest.approx(5.6044e-7)
+
+    def test_the_pressure_named_isa_is_left_as_it_was(self):
+        assert AirDensity.isa(10 * u.km).unit == u.Pa
