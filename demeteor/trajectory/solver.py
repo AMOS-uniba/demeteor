@@ -78,8 +78,8 @@ class _Sights:
         for k, observer in enumerate(job.observers):
             origin = ecef(observer.latitude, observer.longitude, observer.height)
             self.origins.append(np.broadcast_to(origin, (len(observer.times), 3)))
-            self.directions.append(line_of_sight(observer.latitude, observer.longitude,
-                                                 observer.altitude, observer.azimuth))
+            altitude = observer.altitude if job.refraction is None else job.refraction.geometric(observer.altitude)
+            self.directions.append(line_of_sight(observer.latitude, observer.longitude, altitude, observer.azimuth))
             self.sigmas.append(np.radians(observer.sigma) if job.sigma_given else np.ones(len(observer.times)))
             self.owner.append(np.full(len(observer.times), k))
             self.seconds.append(job.seconds(observer))
@@ -129,8 +129,13 @@ class _Line:
 
 def _angular_residuals(point, direction, sights: _Sights):
     """ arcsin(d·n) for every sight, n the normal of the plane through its observer and the line. """
-    normal = _unit(np.cross(point - sights.origin, direction))
-    return np.arcsin(np.clip(np.einsum('ij,ij->i', sights.direction, normal), -1, 1))
+    cross = np.cross(point - sights.origin, direction)
+    length = np.linalg.norm(cross, axis=1)
+    # A line through an observer leaves that observer no plane: the worst residual there is, rather
+    # than a NaN that would stop the optimiser dead
+    normal = cross / np.where(length > 0, length, 1.0)[:, None]
+    residual = np.arcsin(np.clip(np.einsum('ij,ij->i', sights.direction, normal), -1, 1))
+    return np.where(length > 0, residual, math.pi / 2)
 
 
 def _closest(point, direction, sights: _Sights):

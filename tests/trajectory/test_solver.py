@@ -16,6 +16,7 @@ import yaml
 from astropy import units as u
 from astropy.coordinates import ITRS, AltAz, CartesianRepresentation, EarthLocation
 from astropy.time import Time
+from scipy.optimize import brentq as sp_brentq
 
 from demeteor.trajectory import JobError, SolveError, resample, solve
 from demeteor.trajectory.geodesy import ecef, enu, geodetic, line_of_sight
@@ -154,6 +155,47 @@ class TestExact:
         far = itrs.transform_to(GCRS(obstime=Time(EPOCH))).spherical
         assert radiant['right_ascension'] == pytest.approx(far.lon.to_value(u.deg), abs=1e-6)
         assert radiant['declination'] == pytest.approx(far.lat.to_value(u.deg), abs=1e-6)
+
+
+class TestRefraction:
+    def test_taking_refraction_out_is_astropys_putting_it_in_backwards(self):
+        # A point 100 km away at several altitudes, seen through astropy with the catalogue's air
+        # and without: the correction must turn the one into the other
+        from demeteor.trajectory.documents import Refraction
+        location = EarthLocation.from_geodetic(AGO[1] * u.deg, AGO[0] * u.deg, AGO[2] * u.m)
+        refraction = Refraction(pressure=1000.0)
+        for altitude in (80.0, 45.0, 20.0, 10.0, 5.0):
+            alt, az = np.radians(altitude), np.radians(123.0)
+            local = 100e3 * np.array([np.cos(alt) * np.sin(az), np.cos(alt) * np.cos(az), np.sin(alt)])
+            offset = local @ enu(AGO[0], AGO[1])
+            frame = ITRS(CartesianRepresentation(offset * u.m), obstime=Time(EPOCH), location=location)
+            apparent = frame.transform_to(AltAz(obstime=Time(EPOCH), location=location, pressure=100000 * u.Pa,
+                                                obswl=550 * u.nm)).alt.to_value(u.deg)
+            geometric = frame.transform_to(AltAz(obstime=Time(EPOCH), location=location)).alt.to_value(u.deg)
+            assert apparent > geometric
+            assert refraction.geometric(apparent) == pytest.approx(geometric, abs=0.5 / 3600)
+
+    def test_a_job_with_apparent_altitudes_solves_back_to_the_line(self):
+        from demeteor.trajectory.documents import Refraction
+        job, start, velocity = exact_job()
+        refraction = Refraction(pressure=1000.0)
+        for observer in job['observers']:
+            for point in observer['points']:
+                # Apparent from geometric, by inverting the correction numerically
+                geometric = point['altitude']
+                apparent = sp_brentq(lambda a, g=geometric: refraction.geometric(a) - g, geometric - 1, geometric + 1)
+                point['altitude'] = apparent
+        plain = solve(job)
+        job['options']['refraction'] = {'pressure': 1000.0}
+        corrected = solve(job)
+        assert angle(vector(corrected['model']['line']['direction']), velocity) < 1e-6
+        assert angle(vector(plain['model']['line']['direction']), velocity) > 1e-3
+
+    def test_unknown_refraction_keys(self):
+        job, *_ = exact_job()
+        job['options']['refraction'] = {'pressure': 1000.0, 'altitude': 3}
+        with pytest.raises(JobError, match='Unknown refraction keys'):
+            solve(job)
 
 
 class TestFixtures:

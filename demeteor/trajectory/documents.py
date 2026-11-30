@@ -20,6 +20,16 @@ nothing in them is a numpy type, so `yaml.safe_dump` takes them as they are.
             clock:              'offset' (a constant per observer, fitted) or 'fixed' (none fitted)
             reference:          the id whose clock is held, by default the one with the most points
             loss:               'linear' (least squares) or 'soft_l1' (robust), for the geometry
+            refraction:         optional: the altitudes are apparent, refracted by an atmosphere of
+                                pressure [hPa], temperature [C], humidity [0-1] and wavelength [um],
+                                and the solver takes the refraction out. Absent, they are geometric.
+
+`refraction` is there because a plate is fitted against catalogue stars as they appear, refracted
+-- demeteor's own catalogue computes them for 1000 hPa at 550 nm -- and so it turns a trail into
+apparent altitudes too: a minute of arc at 45 degrees, ten at 5. The caller says what the plate was
+fitted with, and the solver applies ERFA's model the other way round. The light of a meteor at 100 km
+crosses nearly all of the air a star's light does, so the astronomical refraction is the right one to
+within a few per cent of itself.
 
 `sigma` is what makes the residuals and the covariance mean something: each angular residual is
 divided by it, so a camera with a poor plate counts for less than a good one, and χ² is a test of the
@@ -71,6 +81,27 @@ class Observer:
 
 
 @dataclasses.dataclass
+class Refraction:
+    pressure: float                         # [hPa]
+    temperature: float = 0.0                # [C]
+    humidity: float = 0.0                   # [0-1]
+    wavelength: float = 0.55                # [um]
+
+    def geometric(self, altitude) -> np.ndarray:
+        """
+        Geometric altitude [deg] of apparent ones: z_true = z + (A + B tan^2 z) tan z, z the apparent
+        zenith distance, A and B from erfa.refco -- the inverse ERFA's atoiq applies, and the one
+        astropy's AltAz uses forwards. Below 3 degrees the tangent is held where ERFA holds it.
+        """
+        import erfa
+
+        a, b = erfa.refco(self.pressure, self.temperature, self.humidity, self.wavelength)
+        elevation = np.radians(np.asarray(altitude, dtype=float))
+        tangent = np.cos(np.maximum(elevation, 0.05)) / np.sin(np.maximum(elevation, 0.05))
+        return np.degrees(elevation - (a + b * tangent ** 2) * tangent)
+
+
+@dataclasses.dataclass
 class Job:
     observers: list[Observer]
     model: str
@@ -78,6 +109,7 @@ class Job:
     reference: str
     loss: str
     epoch: datetime.datetime                # the earliest reported time
+    refraction: Refraction | None = None
 
     def seconds(self, observer: Observer) -> np.ndarray:
         """ An observer's reported times as seconds after the epoch. """
@@ -191,8 +223,18 @@ def read_job(document: dict) -> Job:
     if any(sigmas) and not all(sigmas):
         raise JobError("Some points have a sigma and some do not: give it for all of them or for none")
 
+    refraction = options.get('refraction')
+    if refraction is not None:
+        if not isinstance(refraction, dict) or 'pressure' not in refraction:
+            raise JobError("refraction is a mapping with at least a pressure [hPa]")
+        refraction = Refraction(**{key: _number(refraction[key], f"refraction's {key}")
+                                   for key in ('pressure', 'temperature', 'humidity', 'wavelength')
+                                   if key in refraction})
+        if set(options['refraction']) - {'pressure', 'temperature', 'humidity', 'wavelength'}:
+            raise JobError(f"Unknown refraction keys {sorted(set(options['refraction']) - {'pressure', 'temperature', 'humidity', 'wavelength'})}")
+
     epoch = min(time for observer in observers for time in observer.times)
-    return Job(observers, model, clock, str(reference), loss, epoch)
+    return Job(observers, model, clock, str(reference), loss, epoch, refraction)
 
 
 def iso(time: datetime.datetime) -> str:
