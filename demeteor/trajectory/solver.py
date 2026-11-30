@@ -15,8 +15,8 @@ s: an observer looking along the trajectory pins the direction and not the dista
 along-track uncertainty is range·σ / sin(angle between sight and line).
 
 Errors come from the covariance of each stage, from the Jacobian of the first and the normal matrix of
-the second, scaled by the reduced χ² where sigma was not given. The timing is solved for the fitted
-line, so its errors do not include the line's.
+the second, scaled by the reduced χ² where sigma was not given. The timing is solved on the fitted
+line, so the line's own uncertainty is carried into the timing's by how the timing moves with it.
 
 The result is an `amos-trajectory/1` document, made of plain numbers:
 
@@ -182,7 +182,11 @@ def _geometry(job: Job, sights: _Sights):
     gradient = np.column_stack([(line((fit.x + h) * scale)[1] - line((fit.x - h) * scale)[1]) / 2e-7
                                 for h in steps])
     direction_covariance = gradient @ covariance @ gradient.T
-    return point, direction, chi2, dof, variance, direction_covariance
+
+    def line_at(x):
+        return line(x * scale)
+
+    return point, direction, chi2, dof, variance, direction_covariance, line_at, fit.x, covariance
 
 
 def _timing(job: Job, sights: _Sights, along, range_, sine):
@@ -251,7 +255,8 @@ def solve(document: dict) -> dict:
     if not job.sigma_given:
         warnings.append("No sigma was given: every point weighs the same, and sigma is estimated from the residuals")
 
-    point, direction, chi2_geometry, dof_geometry, variance, direction_covariance = _geometry(job, sights)
+    (point, direction, chi2_geometry, dof_geometry, variance, direction_covariance,
+     line_at, line_parameters, line_covariance) = _geometry(job, sights)
     on_line, along, range_, gap, sine = _closest(point, direction, sights)
     if np.any(range_ <= 0):
         raise SolveError("The trajectory lies behind an observer: the solution is not one")
@@ -262,10 +267,27 @@ def solve(document: dict) -> dict:
         sights.sigma = sights.sigma * sigma_scale
 
     solution, covariance, free, residual, chi2_timing, dof_timing = _timing(job, sights, along, range_, sine)
+    orientation = 1.0
     if solution[1] < 0:
         # It flew the other way along the line than the starting direction pointed
+        orientation = -1.0
         direction, along = -direction, -along
         solution, covariance, free, residual, chi2_timing, dof_timing = _timing(job, sights, along, range_, sine)
+
+    # The timing is solved on the fitted line, and the line is uncertain too: every observer's
+    # distances along it shift with it, nearly by a constant each, which is just what an offset
+    # absorbs. Left out, the offsets' sigmas came out a third too small (pulls of 1.5 over sixty
+    # vamos meteors). The two stages see the noise across and along the path, which are
+    # independent, so the line's part adds: G C Gt, G how the timing moves with the line.
+    def timing_for(parameters):
+        moved_point, moved_direction = line_at(parameters)
+        _, moved_along, moved_range, _, moved_sine = _closest(moved_point, orientation * moved_direction, sights)
+        return _timing(job, sights, moved_along, moved_range, moved_sine)[0]
+
+    step = 1e-6
+    sensitivity = np.column_stack([(timing_for(line_parameters + h) - timing_for(line_parameters - h)) / (2 * step)
+                                   for h in np.eye(4) * step])
+    covariance = covariance + sensitivity @ line_covariance @ sensitivity.T
     s0, v = solution[0], solution[1]
     offsets = np.zeros(len(job.observers))
     offset_sigmas = np.zeros(len(job.observers))
