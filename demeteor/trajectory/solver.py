@@ -9,8 +9,9 @@ pair crossing at the widest angle) and is refined by `scipy.optimize.least_squar
 when a point was seen enters, which is the point: clocks are the least reliable thing here.
 
 **Timing.** Each line of sight crosses the line at some distance s along it. The model says
-s = s0 + v (t + Δt_k), Δt_k the offset of observer k's clock, held at zero for the reference. That is
-linear in (s0, v, v·Δt_k) and solved directly. A point's weight is how well its line of sight fixes
+s = s0 + v (t + Δt_k), Δt_k the offset of observer k's clock, held at zero for the reference -- or,
+with clock 'drift', Δt_k = a_k + b_k (t - t_k), a clock that runs linearly but at its own rate. Both
+are linear in (s0, v, v·a_k, v·b_k) and solved directly. A point's weight is how well its line of sight fixes
 s: an observer looking along the trajectory pins the direction and not the distance, and its
 along-track uncertainty is range·σ / sin(angle between sight and line).
 
@@ -75,6 +76,7 @@ class _Sights:
     def __init__(self, job: Job):
         self.job = job
         self.origins, self.directions, self.sigmas, self.owner, self.seconds = [], [], [], [], []
+        self.time_sigmas, self.centres = [], []
         for k, observer in enumerate(job.observers):
             origin = ecef(observer.latitude, observer.longitude, observer.height)
             self.origins.append(np.broadcast_to(origin, (len(observer.times), 3)))
@@ -83,11 +85,17 @@ class _Sights:
             self.sigmas.append(np.radians(observer.sigma) if job.sigma_given else np.ones(len(observer.times)))
             self.owner.append(np.full(len(observer.times), k))
             self.seconds.append(job.seconds(observer))
+            self.time_sigmas.append(observer.time_sigma)
+            # Where a drifting clock's offset is quoted: mid-sighting, where it and the rate are
+            # least correlated
+            self.centres.append(float(np.mean(self.seconds[-1])))
         self.origin = np.concatenate(self.origins)
         self.direction = np.concatenate(self.directions)
         self.sigma = np.concatenate(self.sigmas)
         self.observer = np.concatenate(self.owner)
         self.second = np.concatenate(self.seconds)
+        self.time_sigma = np.concatenate(self.time_sigmas)
+        self.centre = np.array(self.centres)
 
 
 def _plane_normal(directions):
@@ -194,29 +202,50 @@ def _geometry(job: Job, sights: _Sights):
     return point, direction, chi2, dof, variance, direction_covariance, line_at, fit.x, covariance
 
 
-def _timing(job: Job, sights: _Sights, along, range_, sine):
-    """ s = s0 + v (t + Δt_k): (s0, v, Δt per observer, their covariances, residuals, χ², dof). """
+def _timing(job: Job, sights: _Sights, along, range_, sine, speed=None):
+    """
+    s = s0 + v (t + a_k + b_k (t - t_k)), linear in (s0, v, v a_k, v b_k) and solved directly.
+
+    a_k is observer k's clock offset and b_k its rate, quoted at t_k, the middle of its sighting; the
+    reference has neither, and with clock 'offset' nobody has a rate. Returns the solution, its
+    covariance, which columns are whose ({observer: (offset column, rate column or None)}), the
+    residuals along the line, χ² and the degrees of freedom.
+
+    Each point weighs by how well it fixes its distance along the line: its direction's sigma at its
+    range, spread along the line by 1 / sin(angle between sight and line), and, given a speed, its
+    timestamp's own sigma at that speed.
+    """
     k = len(job.observers)
     reference = [observer.id for observer in job.observers].index(job.reference)
-    free = [index for index in range(k) if index != reference] if job.clock == 'offset' else []
+    free = [index for index in range(k) if index != reference] if job.clock != 'fixed' else []
 
-    columns = [np.ones_like(along), sights.second] + [(sights.observer == index).astype(float) for index in free]
+    columns = [np.ones_like(along), sights.second]
+    owner = {}
+    for index in free:
+        mine = (sights.observer == index).astype(float)
+        owner[index] = [len(columns), None]
+        columns.append(mine)
+        if job.clock == 'drift':
+            owner[index][1] = len(columns)
+            columns.append(mine * (sights.second - sights.centre[index]))
     design = np.column_stack(columns)
-    # How well each sight fixes its distance along the line
     uncertainty = range_ * sights.sigma / sine
+    if speed is not None:
+        uncertainty = np.hypot(uncertainty, abs(speed) * sights.time_sigma)
     weight = 1 / uncertainty
     solution, *_ = np.linalg.lstsq(design * weight[:, None], along * weight, rcond=None)
     residual = along - design @ solution
     chi2 = float(np.sum((residual * weight) ** 2))
     dof = len(along) - design.shape[1]
     if dof <= 0:
-        raise JobError(f"{len(along)} points cannot fix a speed and {len(free)} clock offsets with anything to spare")
+        raise JobError(f"{len(along)} points cannot fix a speed and {design.shape[1] - 2} clock parameters "
+                       f"with anything to spare")
     variance = 1.0 if job.sigma_given else chi2 / dof
     try:
         covariance = np.linalg.inv((design * weight[:, None]).T @ (design * weight[:, None])) * variance
     except np.linalg.LinAlgError:
-        raise SolveError("The timing is singular: the clock offsets and the speed cannot be told apart") from None
-    return solution, covariance, free, residual, chi2, dof
+        raise SolveError("The timing is singular: the clocks and the speed cannot be told apart") from None
+    return solution, covariance, owner, residual, chi2, dof
 
 
 def _radiant(direction, covariance, epoch: datetime.datetime) -> dict:
@@ -271,13 +300,20 @@ def solve(document: dict) -> dict:
     if not job.sigma_given:
         sights.sigma = sights.sigma * sigma_scale
 
-    solution, covariance, free, residual, chi2_timing, dof_timing = _timing(job, sights, along, range_, sine)
+    solution, covariance, owner, residual, chi2_timing, dof_timing = _timing(job, sights, along, range_, sine)
     orientation = 1.0
     if solution[1] < 0:
         # It flew the other way along the line than the starting direction pointed
         orientation = -1.0
         direction, along = -direction, -along
-        solution, covariance, free, residual, chi2_timing, dof_timing = _timing(job, sights, along, range_, sine)
+        solution, covariance, owner, residual, chi2_timing, dof_timing = _timing(job, sights, along, range_, sine)
+    # A timestamp's own sigma weighs by the speed, which the first pass gives; a second settles it
+    speed = None
+    if np.any(sights.time_sigma > 0):
+        for _ in range(2):
+            speed = solution[1]
+            solution, covariance, owner, residual, chi2_timing, dof_timing = _timing(
+                job, sights, along, range_, sine, speed)
 
     # The timing is solved on the fitted line, and the line is uncertain too: every observer's
     # distances along it shift with it, nearly by a constant each, which is just what an offset
@@ -287,25 +323,30 @@ def solve(document: dict) -> dict:
     def timing_for(parameters):
         moved_point, moved_direction = line_at(parameters)
         _, moved_along, moved_range, _, moved_sine = _closest(moved_point, orientation * moved_direction, sights)
-        return _timing(job, sights, moved_along, moved_range, moved_sine)[0]
+        return _timing(job, sights, moved_along, moved_range, moved_sine, speed)[0]
 
     step = 1e-6
     sensitivity = np.column_stack([(timing_for(line_parameters + h) - timing_for(line_parameters - h)) / (2 * step)
                                    for h in np.eye(4) * step])
     covariance = covariance + sensitivity @ line_covariance @ sensitivity.T
     s0, v = solution[0], solution[1]
-    offsets = np.zeros(len(job.observers))
-    offset_sigmas = np.zeros(len(job.observers))
-    for column, index in enumerate(free, start=2):
+    def ratio(column):
+        """ c / v and its sigma, by the delta method, c being the solution's `column` """
         c = solution[column]
-        offsets[index] = c / v
-        # Δt = c / v, by the delta method
-        offset_sigmas[index] = math.sqrt(max(covariance[column, column] / v ** 2
-                                             + c ** 2 * covariance[1, 1] / v ** 4
-                                             - 2 * c * covariance[1, column] / v ** 3, 0.0))
+        variance_ = (covariance[column, column] / v ** 2 + c ** 2 * covariance[1, 1] / v ** 4
+                     - 2 * c * covariance[1, column] / v ** 3)
+        return c / v, math.sqrt(max(variance_, 0.0))
+
+    offsets, offset_sigmas = np.zeros(len(job.observers)), np.zeros(len(job.observers))
+    rates, rate_sigmas = np.zeros(len(job.observers)), np.zeros(len(job.observers))
+    for index, (offset_column, rate_column) in owner.items():
+        offsets[index], offset_sigmas[index] = ratio(offset_column)
+        if rate_column is not None:
+            rates[index], rate_sigmas[index] = ratio(rate_column)
 
     angle = _angular_residuals(point, direction, sights)
-    corrected = sights.second + offsets[sights.observer]
+    corrected = (sights.second + offsets[sights.observer]
+                 + rates[sights.observer] * (sights.second - sights.centre[sights.observer]))
     begin, end = int(np.argmin(along)), int(np.argmax(along))
 
     def at(index):
@@ -338,8 +379,10 @@ def solve(document: dict) -> dict:
             points.append(entry)
         observers.append({
             'id': observer.id,
-            'clock': {'model': 'offset' if job.clock == 'offset' else 'fixed',
-                      'offset': float(offsets[k]), 'sigma': float(offset_sigmas[k])},
+            'clock': {'model': job.clock, 'offset': float(offsets[k]), 'sigma': float(offset_sigmas[k])}
+                     | ({'rate': float(rates[k]), 'rate_sigma': float(rate_sigmas[k]),
+                         'at': iso(job.epoch + datetime.timedelta(seconds=float(sights.centre[k])))}
+                        if job.clock == 'drift' else {}),
             'rms_angle': math.degrees(math.sqrt(float(np.mean(angle[mine] ** 2)))),
             'rms_along': math.sqrt(float(np.mean(residual[mine] ** 2))),
             'points': points,

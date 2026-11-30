@@ -9,15 +9,18 @@ nothing in them is a numpy type, so `yaml.safe_dump` takes them as they are.
           - id:                 anything, as a string; the AMOS server sends the sighting's id
             location:           latitude, longitude [deg], height [m] above the WGS84 ellipsoid
             sigma:              optional, 1σ of every point of this observer [deg]
+            time_sigma:         optional, 1σ of each frame's own timestamp [s], 0 if left out
             points:             two or more, in any order
               - time:           ISO 8601 with its zone (UTC); microseconds are kept
                 altitude:       [deg], geometric (no refraction)
                 azimuth:        [deg], from north through east
                 magnitude:      optional, apparent
                 sigma:          optional, 1σ of this point on the sky [deg]; overrides the observer's
+                time_sigma:     optional, 1σ of this point's timestamp [s]; overrides the observer's
         options:                optional
             model:              'linear' (constant speed along a straight line), the only one so far
-            clock:              'offset' (a constant per observer, fitted) or 'fixed' (none fitted)
+            clock:              'offset' (a constant per observer, fitted), 'drift' (a constant and a
+                                rate, a clock that runs linearly but too fast or slow), or 'fixed'
             reference:          the id whose clock is held, by default the one with the most points
             loss:               'linear' (least squares) or 'soft_l1' (robust), for the geometry
             refraction:         optional: the altitudes are apparent, refracted by an atmosphere of
@@ -30,6 +33,11 @@ apparent altitudes too: a minute of arc at 45 degrees, ten at 5. The caller says
 fitted with, and the solver applies ERFA's model the other way round. The light of a meteor at 100 km
 crosses nearly all of the air a star's light does, so the astronomical refraction is the right one to
 within a few per cent of itself.
+
+`time_sigma` is for timestamps that no clock model can fix: a frame stamped a few milliseconds off on
+its own, as a frame grabber or a busy computer will. A millisecond is 30 m along a meteor at 30 km/s,
+which is as much as a tenth of a degree on the sky at 100 km, so it weighs a point's distance along
+the line as the noise on the sky weighs its direction.
 
 `sigma` is what makes the residuals and the covariance mean something: each angular residual is
 divided by it, so a camera with a poor plate counts for less than a good one, and χ² is a test of the
@@ -48,7 +56,7 @@ JOB_FORMAT = 'amos-trajectory-job/1'
 RESULT_FORMAT = 'amos-trajectory/1'
 
 MODELS = ('linear',)
-CLOCKS = ('offset', 'fixed')
+CLOCKS = ('offset', 'drift', 'fixed')
 LOSSES = ('linear', 'soft_l1')
 
 try:
@@ -78,6 +86,7 @@ class Observer:
     azimuth: np.ndarray                     # [deg]
     magnitude: np.ndarray                   # apparent; NaN where not given
     sigma: np.ndarray                       # [deg]; NaN where not given
+    time_sigma: np.ndarray                  # [s]; 0 where not given
 
 
 @dataclasses.dataclass
@@ -162,12 +171,13 @@ def _observer(data, index: int) -> Observer:
     observer_sigma = data.get('sigma')
     if observer_sigma is not None:
         observer_sigma = _number(observer_sigma, f"{what}'s sigma")
+    observer_time_sigma = _number(data.get('time_sigma', 0.0), f"{what}'s time_sigma")
 
     points = data.get('points')
     if not isinstance(points, list) or len(points) < 2:
         raise JobError(f"{what} has {len(points) if isinstance(points, list) else 'no'} points; "
                        f"a line of sight from one point says nothing about where the meteor was")
-    times, altitude, azimuth, magnitude, sigma = [], [], [], [], []
+    times, altitude, azimuth, magnitude, sigma, time_sigma = [], [], [], [], [], []
     for number, point in enumerate(points):
         where = f"{what}, point {number}"
         if not isinstance(point, dict):
@@ -183,9 +193,12 @@ def _observer(data, index: int) -> Observer:
             raise JobError(f"{where}'s altitude {altitude[-1]} is outside -90 to 90")
         if sigma[-1] <= 0:
             raise JobError(f"{where}'s sigma {sigma[-1]} is not positive")
+        time_sigma.append(_number(point.get('time_sigma', observer_time_sigma), f"{where}'s time_sigma"))
+        if time_sigma[-1] < 0:
+            raise JobError(f"{where}'s time_sigma {time_sigma[-1]} is negative")
 
     return Observer(ident, latitude, longitude, height, times, np.array(altitude), np.array(azimuth),
-                    np.array(magnitude), np.array(sigma))
+                    np.array(magnitude), np.array(sigma), np.array(time_sigma))
 
 
 def read_job(document: dict) -> Job:

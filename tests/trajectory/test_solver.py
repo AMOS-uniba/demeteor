@@ -42,15 +42,16 @@ def angle(a, b):
     return math.degrees(math.acos(np.clip(a @ b / np.linalg.norm(a) / np.linalg.norm(b), -1, 1)))
 
 
-def exact_job(sites=(AGO, ARBO, KNM), offsets=(0.0, 0.4, -0.25), fps=(20.0, 25.0, 30.0), sigma=0.02):
+def exact_job(sites=(AGO, ARBO, KNM), offsets=(0.0, 0.4, -0.25), fps=(20.0, 25.0, 30.0), sigma=0.02,
+              rates=(0.0, 0.0, 0.0)):
     """
     A straight meteor at 30 km/s seen without noise: each site's lines of sight point exactly at it,
-    on the site's own frame grid, with its clock off by its offset.
+    on the site's own frame grid, with its clock off by its offset and gaining its rate per second.
     """
     start = ecef(48.6, 17.9, 105e3)
     velocity = 30e3 * np.array([-0.2, 0.9, -0.38]) / np.linalg.norm([-0.2, 0.9, -0.38])
     observers = []
-    for index, (site, offset, rate) in enumerate(zip(sites, offsets, fps, strict=True)):
+    for index, (site, offset, rate, gain) in enumerate(zip(sites, offsets, fps, rates, strict=True)):
         origin = ecef(*site)
         rows = enu(site[0], site[1])
         points = []
@@ -58,7 +59,7 @@ def exact_job(sites=(AGO, ARBO, KNM), offsets=(0.0, 0.4, -0.25), fps=(20.0, 25.0
             local = rows @ (start + velocity * second - origin)
             altitude = math.degrees(math.atan2(local[2], math.hypot(local[0], local[1])))
             azimuth = math.degrees(math.atan2(local[0], local[1])) % 360
-            reported = EPOCH + datetime.timedelta(seconds=second - offset)
+            reported = EPOCH + datetime.timedelta(seconds=second - offset + gain * second)
             points.append({'time': reported.isoformat(), 'altitude': altitude, 'azimuth': azimuth, 'sigma': sigma})
         observers.append({'id': f'S{index}', 'location': dict(zip(('latitude', 'longitude', 'height'), site, strict=True)),
                           'points': points})
@@ -155,6 +156,57 @@ class TestExact:
         far = itrs.transform_to(GCRS(obstime=Time(EPOCH))).spherical
         assert radiant['right_ascension'] == pytest.approx(far.lon.to_value(u.deg), abs=1e-6)
         assert radiant['declination'] == pytest.approx(far.lat.to_value(u.deg), abs=1e-6)
+
+
+class TestClocks:
+    """ A clock that runs linearly but at its own rate, and timestamps with an error of their own. """
+
+    def test_a_drifting_clock_is_recovered_by_the_drift_model(self):
+        job, start, velocity = exact_job(rates=(0.0, 2e-3, -1e-3))
+        job['options']['clock'] = 'drift'
+        result = solve(job)
+        assert result['speed']['value'] == pytest.approx(30e3, rel=1e-8)
+        clocks = {observer['id']: observer['clock'] for observer in result['observers']}
+        # The clock gains `rate` a second, so it is corrected by losing as much
+        assert clocks['S1']['rate'] == pytest.approx(-2e-3 / (1 + 2e-3), abs=1e-7)
+        assert clocks['S2']['rate'] == pytest.approx(1e-3 / (1 - 1e-3), abs=1e-7)
+        assert clocks['S0'] == {'model': 'drift', 'offset': 0.0, 'sigma': 0.0, 'rate': 0.0, 'rate_sigma': 0.0,
+                                'at': clocks['S0']['at']}
+        for observer in result['observers']:
+            for point in observer['points']:
+                second = (datetime.datetime.fromisoformat(point['corrected_time']) - EPOCH).total_seconds()
+                np.testing.assert_allclose(vector(point), start + velocity * second, atol=1e-3)
+
+    def test_the_offset_model_cannot_follow_it(self):
+        job, *_ = exact_job(rates=(0.0, 2e-3, -1e-3))
+        result = solve(job)
+        assert result['residuals']['rms_along'] > 1.0
+        assert result['speed']['value'] != pytest.approx(30e3, rel=1e-6)
+
+    def test_true_clocks_get_no_rate(self):
+        # To the microsecond the times are written to: half of one over a 0.8 s sighting is 1e-6
+        job, *_ = exact_job()
+        job['options']['clock'] = 'drift'
+        result = solve(job)
+        assert {observer['id']: observer['clock']['rate'] for observer in result['observers']} == pytest.approx(
+            {'S0': 0.0, 'S1': 0.0, 'S2': 0.0}, abs=1e-6)
+
+    def test_a_timestamp_sigma_weighs_points_down(self):
+        # Frames whose time is uncertain fix the speed less well: its sigma grows with theirs
+        job, *_ = exact_job()
+        for observer in job['observers']:
+            for point in observer['points']:
+                point['sigma'] = 0.02
+        steady = solve(job)['speed']['sigma']
+        for observer in job['observers']:
+            observer['time_sigma'] = 0.005
+        assert solve(job)['speed']['sigma'] > 3 * steady
+
+    def test_a_negative_timestamp_sigma_is_refused(self):
+        job, *_ = exact_job()
+        job['observers'][0]['time_sigma'] = -0.001
+        with pytest.raises(JobError, match='time_sigma'):
+            solve(job)
 
 
 class TestRefraction:
