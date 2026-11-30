@@ -41,11 +41,12 @@ LOG_SIGMA = (-12.0, -5.0)
 SPEED = (1e3, 1.5e5)
 #: Where a meteoroid counts as gone: ln of the fraction of its mass left
 GONE = -25.0
-#: Relative step of the finite differences. least_squares's default, 1.5e-8, is finer than the
-#: integrator's tolerance, and the derivatives it gets back are the integrator's noise: the fit
-#: stopped short of the truth even when started on it. 1e-5 moves a position by centimetres to
-#: decimetres, well above the integrator's millimetres.
-DIFF_STEP = 1e-5
+#: Absolute steps of the finite differences, by parameter: distance [m], speed [m/s], log10 K, log10
+#: sigma, then per clock its offset [s] and rate. Absolute, not relative: least_squares scales its
+#: step by the parameter's own value, which for a clock at zero is a step of nothing and a derivative
+#: of zero, so the clocks stayed where they started. Each moves a position by centimetres to metres,
+#: far above the integrator's millimetres.
+STEPS = {'s0': 0.1, 'v0': 0.2, 'log_k': 1e-4, 'log_sigma': 1e-4, 'offset': 1e-4, 'rate': 1e-5}
 #: Where the fit starts, as (log10 K, log10 sigma): one meteoroid barely slows, another a lot
 STARTS = ((-3.0, -7.7), (-1.5, -7.7), (0.0, -7.7))
 
@@ -158,10 +159,28 @@ def fit(job, sights, along, range_, sine, point, direction, linear, owner) -> di
     lower = [-np.inf, SPEED[0], LOG_K[0], LOG_SIGMA[0]] + [-np.inf] * n_clock
     upper = [np.inf, SPEED[1], LOG_K[1], LOG_SIGMA[1]] + [np.inf] * n_clock
 
+    steps = [STEPS['s0'], STEPS['v0'], STEPS['log_k'], STEPS['log_sigma']]
+    for rated in has_rate:
+        steps.append(STEPS['offset'])
+        if rated:
+            steps.append(STEPS['rate'])
+    steps = np.array(steps)
+
+    def jacobian(x, jitter):
+        base = residuals(x, jitter)
+        columns = []
+        for index, step in enumerate(steps):
+            # Forwards unless that leaves the bounds
+            step = step if x[index] + step <= upper[index] else -step
+            moved = x.copy()
+            moved[index] += step
+            columns.append((residuals(moved, jitter) - base) / step)
+        return np.column_stack(columns)
+
     def solve_from(x0, jitter):
-        return sp.optimize.least_squares(residuals, x0, args=(jitter,), bounds=(lower, upper), method='trf',
-                                         x_scale='jac', xtol=1e-12, ftol=1e-12, gtol=1e-12, max_nfev=400,
-                                         diff_step=DIFF_STEP)
+        return sp.optimize.least_squares(residuals, x0, jac=jacobian, args=(jitter,), bounds=(lower, upper),
+                                         method='trf', x_scale='jac', xtol=1e-12, ftol=1e-12, gtol=1e-12,
+                                         max_nfev=400)
 
     # From the constant-speed solution, at a few strengths of drag: a meteoroid that barely slows
     # leaves K and sigma loosely tied, and the best start is the one that ends lowest
@@ -198,18 +217,42 @@ def fit(job, sights, along, range_, sine, point, direction, linear, owner) -> di
     if dof <= 0:
         raise JobError(f"{len(along)} points cannot fix a decelerating flight and its clocks with anything to spare")
     variance = 1.0 if job.sigma_given else chi2 / dof
+    free, held = _determined(result)
     try:
-        covariance = np.linalg.inv(result.jac.T @ result.jac) * variance
+        reduced = np.linalg.inv(result.jac[:, free].T @ result.jac[:, free]) * variance
     except np.linalg.LinAlgError:
-        raise SolveError("The ablation model is singular: its parameters cannot be told apart") from None
+        raise SolveError("The ablation model is singular: its speed and clocks cannot be told apart") from None
+    # What the data cannot fix is held where the fit left it: no uncertainty of its own, and none
+    # passed on to the rest
+    covariance = np.zeros((result.x.size, result.x.size))
+    covariance[np.ix_(free, free)] = reduced
 
     s, v, log_mu = model(result.x)
     return {
-        'x': result.x, 'jac': result.jac, 'covariance': covariance, 'unpack': unpack, 'residual': along - s,
+        'x': result.x, 'jac': result.jac, 'free': free, 'held': held, 'covariance': covariance, 'unpack': unpack,
+        'residual': along - s,
         'chi2': chi2,
         'dof': dof, 'jitter': jitter, 'speeds': v, 'log_mu': log_mu, 't0': t0, 'air': air,
         'residuals': residuals, 'observers': observers, 'has_rate': has_rate,
     }
+
+
+def _determined(result) -> tuple[list[int], list[int]]:
+    """
+    Which parameters the data fix, and which they do not: log K and log sigma pinned at a bound, or so
+    loosely tied that the normal matrix is singular with them. A meteoroid that barely slows where it
+    was seen says nothing about how it would have slowed: there K and sigma are not a result, and
+    holding them keeps them from smearing an infinite uncertainty over the speed and the clocks.
+    """
+    n = result.x.size
+    held = [index for index in (2, 3) if result.active_mask[index] != 0]
+    for candidate in ([], [3], [2, 3]):
+        trial = sorted(set(held) | set(candidate))
+        free = [index for index in range(n) if index not in trial]
+        normal = result.jac[:, free].T @ result.jac[:, free]
+        if np.linalg.cond(normal) < 1e13:
+            return free, trial
+    return free, trial
 
 
 def line_sensitivity(fitted, jitter, moved) -> np.ndarray:
@@ -218,11 +261,13 @@ def line_sensitivity(fitted, jitter, moved) -> np.ndarray:
     dr/dline, the residuals' derivative found by moving the line and nothing else. `moved(h)` gives
     (along, spatial, air) for the line moved by h in its four parameters.
     """
-    jac = fitted['jac']
+    jac = fitted['jac'][:, fitted['free']]
     columns = []
     for h in np.eye(4) * 1e-6:
         plus = fitted['residuals'](fitted['x'], jitter, *moved(h))
         minus = fitted['residuals'](fitted['x'], jitter, *moved(-h))
         columns.append((plus - minus) / 2e-6)
     derivative = np.column_stack(columns)
-    return -np.linalg.solve(jac.T @ jac, jac.T @ derivative)
+    sensitivity = np.zeros((fitted['x'].size, 4))
+    sensitivity[fitted['free']] = -np.linalg.solve(jac.T @ jac, jac.T @ derivative)
+    return sensitivity

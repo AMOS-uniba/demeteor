@@ -327,6 +327,17 @@ class TestFixtures:
         assert result['model']['parameters']['k'] == pytest.approx(0.121, rel=0.2)
         assert all('speed' in point for observer in result['observers'] for point in observer['points'])
 
+    def test_a_meteor_that_does_not_slow_is_still_solved_by_the_ablation_model(self):
+        # A straight meteor at 105 km, on one frame grid for all, with clocks that start at zero: K and
+        # sigma say nothing and are held, and the clocks must still be fitted, which a relative
+        # finite-difference step at zero did not do
+        job, *_ = exact_job(offsets=(0.0, 0.0, 0.0), fps=(25.0, 25.0, 25.0))
+        job['options'] |= {'model': 'ablation'}
+        result = solve(job)
+        assert result['speed']['value'] == pytest.approx(30e3, abs=2.0)
+        assert any('No measurable' in warning for warning in result['warnings'])
+        assert all(abs(observer['clock']['offset']) < 1e-4 for observer in result['observers'])
+
     def test_the_constant_speed_on_the_same_meteor_is_slower(self):
         job, truth = load('ablation')
         linear = solve(job)['speed']['value']

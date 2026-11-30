@@ -451,12 +451,17 @@ def solve(document: dict) -> dict:
         point_speeds = fitted['speeds']
         parameters = {
             't0': float(fitted['t0']), 's0': float(s0), 'v0': float(v),
-            'k': float(k), 'log10_k_sigma': float(errors[2]),
-            'sigma': float(sigma_ablation), 'log10_sigma_sigma': float(errors[3]),
+            'k': float(k), 'log10_k_sigma': None if 2 in fitted['held'] else float(errors[2]),
+            'sigma': float(sigma_ablation), 'log10_sigma_sigma': None if 3 in fitted['held'] else float(errors[3]),
             'atmosphere': job.atmosphere,
             # How much of the meteoroid the model has left at the last measured point
             'mass_left': float(np.exp(np.min(fitted['log_mu']))),
         }
+        if fitted['held']:
+            names = {2: 'K', 3: 'sigma'}
+            warnings.append(f"No measurable {'deceleration' if 2 in fitted['held'] else 'ablation'}: "
+                            f"{' and '.join(names[index] for index in fitted['held'])} held where the fit left "
+                            f"{'them' if len(fitted['held']) > 1 else 'it'}, without an uncertainty")
 
     angle = _angular_residuals(point, direction, sights)
     corrected = (sights.second + offsets[sights.observer]
