@@ -54,6 +54,7 @@ from astropy.coordinates import GCRS, ITRS, CartesianRepresentation
 from astropy.time import Time
 
 from .documents import RESULT_FORMAT, SOFTWARE, Job, JobError, SolveError, iso, read_job
+from . import ablation
 from .geodesy import ecef, geodetic, line_of_sight
 
 #: Planes crossing at less than this cannot fix a line at all [rad]: 0.01 degrees
@@ -376,7 +377,10 @@ def solve(document: dict) -> dict:
         orientation = -1.0
         direction, along = -direction, -along
         solution, covariance, owner, residual, chi2_timing, dof_timing = _timing(job, sights, along, range_, sine)
-    # The timestamps' own errors, given or estimated, and the fit that is not biased by them
+    # The timestamps' own errors, given or estimated, and the fit that is not biased by them. What the
+    # job gave is kept apart: a motion model fitted later estimates its own, since a constant speed
+    # reads a deceleration it cannot follow as jitter
+    given_time_sigma = sights.time_sigma.copy()
     start = (solution, covariance, owner, residual, chi2_timing, dof_timing)
     solution, covariance, owner, residual, chi2_timing, dof_timing, jitter = _deming(
         job, sights, along, range_, sine, start)
@@ -412,6 +416,48 @@ def solve(document: dict) -> dict:
         if rate_column is not None:
             rates[index], rate_sigmas[index] = ratio(rate_column)
 
+    speed_sigma = math.sqrt(max(float(covariance[1, 1]), 0.0))
+    point_speeds = np.full(along.shape, v)
+    parameters = {'s0': float(s0), 'v': float(v)}
+
+    if job.model == 'ablation':
+        sights.time_sigma = given_time_sigma
+        fitted = ablation.fit(job, sights, along, range_, sine, point, direction, (s0, v, offsets, rates), owner)
+
+        def moved(h):
+            moved_point, moved_direction = line_at(line_parameters + h)
+            moved_direction = orientation * moved_direction
+            _, moved_along, moved_range, _, moved_sine = _closest(moved_point, moved_direction, sights)
+            return (moved_along, moved_range * sights.sigma / moved_sine,
+                    ablation.AlongLine(moved_point, moved_direction, moved_along, job.atmosphere))
+
+        sensitivity = ablation.line_sensitivity(fitted, fitted['jitter'], moved)
+        fitted_covariance = fitted['covariance'] + sensitivity @ line_covariance @ sensitivity.T
+        x = fitted['x']
+        s0, v, k, sigma_ablation, offsets, rates = fitted['unpack'](x)
+        errors = np.sqrt(np.maximum(np.diag(fitted_covariance), 0.0))
+        offset_sigmas, rate_sigmas = np.zeros(len(job.observers)), np.zeros(len(job.observers))
+        column = 4
+        for index, rated in zip(fitted['observers'], fitted['has_rate'], strict=True):
+            offset_sigmas[index] = errors[column]
+            column += 1
+            if rated:
+                rate_sigmas[index] = errors[column]
+                column += 1
+        speed_sigma = float(errors[1])
+        residual, chi2_timing, dof_timing = fitted['residual'], fitted['chi2'], fitted['dof']
+        jitter = fitted['jitter']
+        sights.time_sigma = jitter
+        point_speeds = fitted['speeds']
+        parameters = {
+            't0': float(fitted['t0']), 's0': float(s0), 'v0': float(v),
+            'k': float(k), 'log10_k_sigma': float(errors[2]),
+            'sigma': float(sigma_ablation), 'log10_sigma_sigma': float(errors[3]),
+            'atmosphere': job.atmosphere,
+            # How much of the meteoroid the model has left at the last measured point
+            'mass_left': float(np.exp(np.min(fitted['log_mu']))),
+        }
+
     angle = _angular_residuals(point, direction, sights)
     corrected = (sights.second + offsets[sights.observer]
                  + rates[sights.observer] * (sights.second - sights.centre[sights.observer]))
@@ -441,6 +487,7 @@ def solve(document: dict) -> dict:
                 'residual_angle': math.degrees(float(angle[index])),
                 'residual_perpendicular': float(gap[index]),
                 'residual_along': float(residual[index]),
+                'speed': float(point_speeds[index]),
             }
             if math.isfinite(magnitude):
                 entry['absolute_magnitude'] = float(magnitude - 5 * math.log10(range_[index] / 100e3))
@@ -467,13 +514,15 @@ def solve(document: dict) -> dict:
         'epoch': iso(job.epoch),
         'model': {
             'name': job.model,
-            'parameters': {'s0': float(s0), 'v': float(v)},
+            'parameters': parameters,
             'line': {
                 'point': {'x': float(point[0]), 'y': float(point[1]), 'z': float(point[2])},
                 'direction': {'x': float(direction[0]), 'y': float(direction[1]), 'z': float(direction[2])},
             },
         },
-        'speed': {'value': float(v), 'sigma': math.sqrt(max(float(covariance[1, 1]), 0.0))},
+        # For 'ablation', the speed at the first measured point, which is as near the entry speed as
+        # the data come; for 'linear', the one speed there is
+        'speed': {'value': float(v), 'sigma': speed_sigma},
         'radiant': _radiant(direction, direction_covariance, job.epoch),
         'begin': at(begin),
         'end': at(end),
@@ -499,9 +548,17 @@ def resample(result: dict, seconds) -> np.ndarray:
     model rather than stored instead of the measurements.
     """
     model = result['model']
-    if model['name'] != 'linear':
-        raise ValueError(f"No resampling for model {model['name']!r}")
     point = np.array([model['line']['point'][axis] for axis in 'xyz'])
     direction = np.array([model['line']['direction'][axis] for axis in 'xyz'])
-    s = model['parameters']['s0'] + model['parameters']['v'] * np.asarray(seconds, dtype=float)
+    seconds = np.asarray(seconds, dtype=float)
+    parameters = model['parameters']
+    if model['name'] == 'linear':
+        s = parameters['s0'] + parameters['v'] * seconds
+    elif model['name'] == 'ablation':
+        along = np.array([point_['along_track'] for observer in result['observers'] for point_ in observer['points']])
+        air = ablation.AlongLine(point, direction, along, parameters['atmosphere'])
+        s, _, _ = ablation.fly(air, parameters['t0'], parameters['s0'], parameters['v0'], parameters['k'],
+                               parameters['sigma'], seconds)
+    else:
+        raise ValueError(f"No resampling for model {model['name']!r}")
     return point + np.outer(s, direction)

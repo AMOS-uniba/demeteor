@@ -7,7 +7,7 @@ import numpy as np
 from astropy import units as u
 from astropy.coordinates import Angle
 
-from demeteor.physics.atmosphere import AirMass, AirDensity, us1976_density
+from demeteor.physics.atmosphere import AirMass, AirDensity, asmodeus_density, us1976_density
 
 
 class TestAtmosphere:
@@ -278,3 +278,22 @@ class TestUS1976:
 
     def test_the_pressure_named_isa_is_left_as_it_was(self):
         assert AirDensity.isa(10 * u.km).unit == u.Pa
+
+
+class TestAsmodeusMSIS:
+    """
+    The profile ASMODEUS flew its meteoroids through, ported: these are asmodeus's own
+    air_density_MSIS at those heights, run on its source.
+    """
+    @pytest.mark.parametrize('height, density', [
+        (-10.0, 1.2175), (0.0, 1.218), (250.0, 1.18556822), (80123.0, 1.98762718e-05),
+        (99999.9, 4.18807440e-07), (123456.0, 1.20591839e-08), (400001.0, 7.68978856e-13),
+        (499700.0, 9.55786678e-14), (500000.0, 0.0), (600000.0, 0.0),
+    ])
+    def test_it_is_asmodeus(self, height, density):
+        assert asmodeus_density(height) == pytest.approx(density, rel=1e-8)
+
+    def test_it_is_not_the_standard(self):
+        # A quarter less air at 100 km: which of the two a fit assumes changes its drag
+        assert asmodeus_density(100e3) / us1976_density(100e3) == pytest.approx(0.747, abs=0.01)
+

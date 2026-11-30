@@ -18,7 +18,10 @@ nothing in them is a numpy type, so `yaml.safe_dump` takes them as they are.
                 sigma:          optional, 1σ of this point on the sky [deg]; overrides the observer's
                 time_sigma:     optional, 1σ of this point's timestamp [s]; overrides the observer's
         options:                optional
-            model:              'linear' (constant speed along a straight line), the only one so far
+            model:              'linear' (constant speed along a straight line), or 'ablation' (the
+                                single-body drag and ablation equations along it: ablation.py)
+            atmosphere:         for 'ablation', the air density: 'us1976' (default) or 'asmodeus', the
+                                MSIS profile ASMODEUS used
             clock:              'offset' (a constant per observer, fitted), 'drift' (a constant and a
                                 rate, a clock that runs linearly but too fast or slow), or 'fixed'
             reference:          the id whose clock is held, by default the one with the most points
@@ -59,7 +62,8 @@ import numpy as np
 JOB_FORMAT = 'amos-trajectory-job/1'
 RESULT_FORMAT = 'amos-trajectory/1'
 
-MODELS = ('linear',)
+MODELS = ('linear', 'ablation')
+ATMOSPHERES = ('us1976', 'asmodeus')
 CLOCKS = ('offset', 'drift', 'fixed')
 JITTERS = ('estimate', 'none')
 LOSSES = ('linear', 'soft_l1')
@@ -125,6 +129,7 @@ class Job:
     epoch: datetime.datetime                # the earliest reported time
     refraction: Refraction | None = None
     jitter: str = 'estimate'
+    atmosphere: str = 'us1976'
 
     def seconds(self, observer: Observer) -> np.ndarray:
         """ An observer's reported times as seconds after the epoch. """
@@ -246,6 +251,9 @@ def read_job(document: dict) -> Job:
     if any(sigmas) and not all(sigmas):
         raise JobError("Some points have a sigma and some do not: give it for all of them or for none")
 
+    atmosphere = options.get('atmosphere', 'us1976')
+    if atmosphere not in ATMOSPHERES:
+        raise JobError(f"Unknown atmosphere {atmosphere!r}; known: {', '.join(ATMOSPHERES)}")
     jitter = options.get('jitter', 'estimate')
     if jitter not in JITTERS:
         raise JobError(f"Unknown jitter {jitter!r}; known: {', '.join(JITTERS)}")
@@ -260,7 +268,7 @@ def read_job(document: dict) -> Job:
             raise JobError(f"Unknown refraction keys {sorted(set(options['refraction']) - {'pressure', 'temperature', 'humidity', 'wavelength'})}")
 
     epoch = min(time for observer in observers for time in observer.times)
-    return Job(observers, model, clock, str(reference), loss, epoch, refraction, jitter)
+    return Job(observers, model, clock, str(reference), loss, epoch, refraction, jitter, atmosphere)
 
 
 def iso(time: datetime.datetime) -> str:

@@ -148,3 +148,27 @@ def _us1976(height: u.Quantity) -> u.Quantity:
 
 
 AirDensity.us1976 = staticmethod(_us1976)
+
+
+def asmodeus_density(height):
+    """
+    Air density [kg m-3] at a geometric height [m], from the MSIS profile ASMODEUS used, interpolated
+    linearly in log density between its 500 m steps -- as asmodeus does, minus its own one fault,
+    which is none here: it returns the sea-level value below the ground and zero above 500 km, and so
+    does this. Plain floats or numpy arrays, like us1976_density.
+
+    Not a standard: one profile for one place and season. It is here so that what vamos flies and
+    what the solver fits can be compared with what the thesis computed.
+    """
+    from ._asmodeus_msis import LOG_DENSITY_G_CM3
+
+    table = np.asarray(LOG_DENSITY_G_CM3)
+    height = np.asarray(height, dtype=float)
+    result = np.exp(np.interp(height, np.arange(table.size) * 500.0, table)) * 1000.0
+    result = np.where(height < 0, 1.2175, result)
+    result = np.where(height >= 500e3, 0.0, result)
+    return result if result.ndim else float(result)
+
+
+#: The air density profiles by name, for a caller that is configured rather than coded
+DENSITY_PROFILES = {'us1976': us1976_density, 'asmodeus': asmodeus_density}

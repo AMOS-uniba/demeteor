@@ -316,6 +316,23 @@ class TestFixtures:
         assert angle(vector(result['radiant']['itrs']), vector(truth['radiant'])) < 0.2
         assert 0.8 * truth['speed'] < result['speed']['value'] < 1.0 * truth['speed']
 
+    def test_the_ablation_model_finds_the_entry_speed(self):
+        job, truth = load('ablation')
+        job['options'] = {'model': 'ablation', 'reference': job['observers'][0]['id']}
+        result = solve(job)
+        points = [point for observer in truth['observers'] for point in observer['points']]
+        entry = min(points, key=lambda point: point['time'])['speed']
+        assert abs(result['speed']['value'] - entry) < 4 * result['speed']['sigma']
+        assert result['model']['name'] == 'ablation'
+        assert result['model']['parameters']['k'] == pytest.approx(0.121, rel=0.2)
+        assert all('speed' in point for observer in result['observers'] for point in observer['points'])
+
+    def test_the_constant_speed_on_the_same_meteor_is_slower(self):
+        job, truth = load('ablation')
+        linear = solve(job)['speed']['value']
+        job['options'] = {'model': 'ablation'}
+        assert solve(job)['speed']['value'] > linear + 300
+
     def test_without_sigma_it_is_estimated(self):
         job, truth = load('linear')
         for observer in job['observers']:
@@ -370,6 +387,12 @@ class TestRefusals:
         job, *_ = exact_job()
         del job['observers'][0]['points'][0]['sigma']
         with pytest.raises(JobError, match='for all of them or for none'):
+            solve(job)
+
+    def test_an_unknown_atmosphere(self):
+        job, *_ = exact_job()
+        job['options']['atmosphere'] = 'mars'
+        with pytest.raises(JobError, match='Unknown atmosphere'):
             solve(job)
 
     def test_an_unknown_reference(self):
