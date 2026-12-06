@@ -46,6 +46,8 @@ class Catalogue:
         # happened to start -- work nobody asked for, at coordinates nobody meant.
         self.planets = pd.DataFrame(columns=self.COLUMNS)
         self.planets_skycoord = None
+        # Where and when the planets above were built for, so that asking again is free
+        self._planets_for = None
 
         if filename is None:
             self._populated = False
@@ -84,7 +86,16 @@ class Catalogue:
         magnitude. It cost four call sites across three programs, each of which asked altaz() for a
         past moment and then vmag() for none, so that a planet was drawn where it stood then and
         sized by how bright it is today -- Venus by 1.6 magnitudes, a factor of four in flux.
+
+        Asked again for the same place and moment it does nothing. radec(), altaz() and vmag() each
+        call this, and a caller wanting a moment's positions and brightnesses calls two or three of
+        them: eight ephemerides each time, some 60 ms, which was two thirds of what the AMOS server
+        spent drawing a sensor's sky. Remembering the last one keeps every call as safe as before,
+        since each still names its moment, and makes the second and third free.
         """
+        moment = self._moment(location, time)
+        if moment is not None and moment == self._planets_for:
+            return
         sun = get_body('sun', time=time, location=location)
 
         planets = []
@@ -110,6 +121,20 @@ class Catalogue:
         self.planets_skycoord = SkyCoord(self.planets.ra.to_numpy() * u.deg,
                                          self.planets.dec.to_numpy() * u.deg,
                                          frame=FK5(equinox=Time('J2000')))
+        self._planets_for = moment
+
+    @staticmethod
+    def _moment(location: EarthLocation, time: Time) -> Optional[tuple]:
+        """
+        A place and a moment as something to compare: the geocentric position in metres and the
+        two halves of the Julian date in their scale. Equal for equal arguments however they were
+        made, and None -- never cached -- for anything that will not reduce to numbers.
+        """
+        try:
+            where = tuple(float(v.to_value(u.m)) for v in location.geocentric)
+            return where, float(time.jd1), float(time.jd2), time.scale
+        except (AttributeError, TypeError, ValueError):
+            return None
 
     def radec(self,
               location: EarthLocation,
