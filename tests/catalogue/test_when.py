@@ -127,3 +127,58 @@ class TestStarsWithoutPlanets:
 
         assert len(catalogue.radec(WHERE, WHEN, planets=False, masked=True)) \
             == len(catalogue.stars) - 4
+
+
+class TestThePlanetsAreBuiltOncePerMoment:
+    """
+    radec(), altaz() and vmag() each build the planets, eight ephemerides, and a caller wanting a
+    moment's positions and brightnesses asks two or three of them. The second and third are free;
+    anything else -- another moment, another place -- is built afresh.
+    """
+    @pytest.fixture
+    def ephemerides(self, monkeypatch):
+        from demeteor.catalogue import catalogue as module
+        calls = []
+        real = module.get_body
+
+        def counted(*args, **kwargs):
+            calls.append(args[0] if args else kwargs.get('body'))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(module, 'get_body', counted)
+        return calls
+
+    def test_one_moment_three_ways_is_one_build(self, catalogue, ephemerides):
+        catalogue.altaz(WHERE, WHEN, masked=False)
+        catalogue.vmag(WHERE, WHEN, masked=False)
+        catalogue.radec(WHERE, WHEN, masked=False)
+
+        assert len(ephemerides) == len(Catalogue.PLANETS) + 1     # and the Sun, for the phases
+
+    def test_the_same_moment_made_twice_is_still_the_same(self, catalogue, ephemerides):
+        catalogue.vmag(WHERE, WHEN, masked=False)
+        catalogue.vmag(EarthLocation(17.27 * u.deg, 48.37 * u.deg, 531 * u.m),
+                       Time(WHEN.datetime.replace(tzinfo=datetime.UTC)), masked=False)
+
+        assert len(ephemerides) == len(Catalogue.PLANETS) + 1
+
+    @pytest.mark.parametrize('elsewhere, other', [
+        (WHERE, WHEN + 1 * u.s),
+        (EarthLocation(17.27 * u.deg, 48.37 * u.deg, 532 * u.m), WHEN),
+    ], ids=['a second later', 'a metre higher'])
+    def test_another_moment_or_place_is_built_afresh(self, catalogue, ephemerides, elsewhere, other):
+        catalogue.vmag(WHERE, WHEN, masked=False)
+        catalogue.vmag(elsewhere, other, masked=False)
+
+        assert len(ephemerides) == 2 * (len(Catalogue.PLANETS) + 1)
+
+    def test_and_comes_out_as_it_would_have(self, catalogue):
+        """ Back and forth between two moments: what is remembered is always the latest """
+        fresh = Catalogue.bundled()
+        catalogue.vmag(WHERE, WHEN, masked=False)
+        catalogue.vmag(WHERE, LATER, masked=False)
+        again = catalogue.altaz(WHERE, WHEN, masked=False)[:len(Catalogue.PLANETS)]
+        expected = fresh.altaz(WHERE, WHEN, masked=False)[:len(Catalogue.PLANETS)]
+
+        assert np.all(again.separation(expected).arcsecond < 1e-6)
+        assert np.array_equal(catalogue.vmag(WHERE, WHEN, masked=False), fresh.vmag(WHERE, WHEN, masked=False))
