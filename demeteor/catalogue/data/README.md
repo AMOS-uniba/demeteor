@@ -44,3 +44,44 @@ are a net gain of 44 -- 428 stars now have one against 384 -- almost all from th
 went the other way, of which Capella's is a correction, the name moving from the companion to the
 primary. It also fixed `Yunü`, which 4.2 carried as `YunÃ¼`: UTF-8 read as Latin-1 somewhere
 upstream.
+
+# Constellations bundled with demeteor
+
+Read by `constellations.py`, through `Catalogue.constellation_lines()`, `constellation_boundaries()`
+and `constellation_labels()`.
+
+## `constellations.lines.json`, `constellations.json`
+
+The stick figures of the 88 constellations, and where to write their names, from **d3-celestial**
+by **Olaf Frohn**.
+
+- Source: <https://github.com/ofrohn/d3-celestial>, `data/`
+- Licence: **BSD 3-Clause**, reproduced in full in `LICENSE.d3-celestial` beside this file, which
+  must travel with these two files.
+- Copies of the originals, unchanged: GeoJSON, right ascension written as a longitude from -180 to
+  180 degrees, J2000.
+
+d3-celestial's own list of sources gives for these: the
+[IAU constellation charts](https://www.iau.org/Iau/Science/What-we-do/The-Constellations), by
+Roger Sinnott and Rick Fienberg with *Sky & Telescope* (figures after Alan MacRobert), which the
+IAU publishes under **Creative Commons Attribution 4.0 International (CC BY 4.0)**, with the name
+positions and some changes to the lines by Olaf Frohn.
+
+## `constellation-boundaries-B1875.dat`
+
+The IAU constellation boundaries as Delporte (1930) defined them, for the equinox of 1875: file
+`bound_18.dat` of
+
+> Davenhall A.C., Leggett S.K., *Constellation Boundary Data* (1989), CDS VizieR catalogue VI/49,
+> <https://cdsarc.cds.unistra.fr/viz-bin/cat/VI/49>, 1997yCat.6049....0D
+
+- A copy of the original, unchanged.
+- VizieR's terms are free use with citation of the authors and of CDS: *This research has made use
+  of the VizieR catalogue access tool, CDS, Strasbourg, France* (DOI 10.26093/cds/vizier).
+
+`constellations.py` turns it into J2000 as the catalogue's authors did for their own J2000 file
+(`bound_20.dat`): every edge, a meridian or a parallel in 1875, interpolated every degree, then
+precessed. That file itself is not used, because VizieR serves it sorted by right ascension, with
+the points of all the outlines mixed together. Its points agree with these to within 20 arcseconds;
+`tests/catalogue/data/` keeps one in ten of them to check that. The records at the South Pole,
+which the catalogue adds to Octans as a plotting aid, are not drawn.

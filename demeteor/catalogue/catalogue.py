@@ -10,6 +10,8 @@ from pathlib import Path
 from astropy.coordinates import EarthLocation, FK5, SkyCoord, AltAz, get_body, concatenate, Angle
 from astropy.time import Time
 from astropy import units as u
+
+from . import constellations
 from numpy.ma.core import shape
 
 
@@ -189,6 +191,36 @@ class Catalogue:
         self.build_planets(location, time)
         vmags = pd.concat([self.planets, self.stars]).vmag.to_numpy(dtype=float)
         return vmags[self.mask] if masked else vmags
+
+    # The constellations come with any catalogue, the bundled one or another: they do not depend on
+    # its stars. Here so that whoever holds a Catalogue finds them; see constellations.py.
+
+    @staticmethod
+    def constellation_lines(centre: Optional[SkyCoord] = None,
+                            radius: Optional[Angle] = None,
+                            *,
+                            step: Angle = 1 * u.deg) -> constellations.Polylines:
+        """
+        The stick figures, in FK5 J2000, cut into great-circle pieces of at most `step`. With a
+        `centre` (any frame astropy can take to FK5) and a `radius`, only the runs of lines that may
+        reach that area of the sky -- a field of view -- each kept whole to its ends, so that a
+        line crossing the edge of the field runs on past it.
+        """
+        return constellations.constellation_lines(centre, radius, step=step)
+
+    @staticmethod
+    def constellation_boundaries(centre: Optional[SkyCoord] = None,
+                                 radius: Optional[Angle] = None,
+                                 *,
+                                 step: Angle = 1 * u.deg) -> constellations.Polylines:
+        """ The IAU boundaries, one closed outline per constellation (two for Serpens); as constellation_lines """
+        return constellations.constellation_boundaries(centre, radius, step=step)
+
+    @staticmethod
+    def constellation_labels(centre: Optional[SkyCoord] = None,
+                             radius: Optional[Angle] = None) -> constellations.Labels:
+        """ Where to write each constellation's name, in FK5 J2000; with an area, those inside it """
+        return constellations.constellation_labels(centre, radius)
 
     def names(self, *, masked: bool) -> np.ndarray:
         """
