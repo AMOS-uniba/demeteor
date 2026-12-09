@@ -8,7 +8,8 @@ useless for telling a fit that works from one that happens to land somewhere pla
 Here the truth is known because the dots were made from it: take a plate, take real stars from the
 catalogue, invert the plate to find where each would fall on the sensor, and hand those back as a
 job. From the plate itself the fit is then exact, which is the floor everything else is measured
-against -- and from a plate 1.5 degrees off it is not, which is the finding this file exists for.
+against. From a plate 1.5 degrees off the refinement alone is not, which is the finding this file
+was written for; the coarse stage in front of it is, and TestTheCoarseStage says how far off.
 """
 import datetime
 import math
@@ -18,10 +19,12 @@ import numpy as np
 import pytest
 from astropy.coordinates import EarthLocation
 from astropy.time import Time
+from scipy.spatial import cKDTree
 
 from demeteor.catalogue import Catalogue
 from demeteor.fitting import JobError, fit
-from demeteor.fitting.driver import DOCUMENT, plate_from_degrees, plate_to_degrees
+from demeteor.fitting.coarse import Transform, coarse, vote
+from demeteor.fitting.driver import DEFAULTS, DOCUMENT, build_matcher, plate_from_degrees, plate_to_degrees
 from demeteor.projections import BorovickaProjection
 
 WHERE = dict(latitude=48.372763, longitude=17.273933, altitude=580.0)
@@ -97,7 +100,8 @@ class TestItRecoversThePlate:
 
     def test_a_drifted_baseline_is_improved_but_not_recovered(self, stars):
         """
-        Where the method's reach ends, pinned so that moving it is visible.
+        Where the refinement's reach ends, without the coarse stage, pinned so that moving it is
+        visible.
 
         Started 1.5 degrees out in a0 and 2% out in V, the fit lands at about 0.8 degrees and stays
         there: 4000 iterations and 20000 give the same number to five places, so it is not an
@@ -109,12 +113,12 @@ class TestItRecoversThePlate:
         1.5 degrees is a deliberately unreasonable start. Twelve parameters over a whole sky do not
         get searched blind, and no real caller starts blind: a camera that has been pointed at the
         sky has been fitted once. What this pins is the size of the drift the refinement tolerates,
-        not a defect waiting on a fix.
+        not a defect waiting on a fix. Finding the pairing first is the coarse stage's, below.
         """
         wrong = dict(TRUTH, a0=TRUTH['a0'] + 1.5, v=TRUTH['v'] * 1.02)
 
-        plain = fit(job_for(stars, wrong, mask_distant=None))['reductions'][0]['fit']
-        prefit = fit(job_for(stars, wrong, mask_distant=None,
+        plain = fit(job_for(stars, wrong, mask_distant=None, coarse_reach=None))['reductions'][0]['fit']
+        prefit = fit(job_for(stars, wrong, mask_distant=None, coarse_reach=None,
                              iterations=20000, pre_iterations=200))['reductions'][0]['fit']
 
         assert plain['residual_rms'] == pytest.approx(0.83, abs=0.1)
@@ -128,15 +132,83 @@ class TestItRecoversThePlate:
         to 0.8. Worth knowing when reading a bad result: the limit that protects a good baseline is
         also what a bad one runs into first, and past a point it removes the catalogue entirely,
         which is a JobError rather than a poor fit. TestTheCatalogueCanBeMaskedToNothing covers that
-        end.
+        end. The coarse stage runs before the mask and so is not limited by it; this is without.
         """
         wrong = dict(TRUTH, a0=TRUTH['a0'] + 1.5, v=TRUTH['v'] * 1.02)
 
-        tight = fit(job_for(stars, wrong, mask_distant=0.5))['reductions'][0]['fit']
-        loose = fit(job_for(stars, wrong, mask_distant=2.0))['reductions'][0]['fit']
+        tight = fit(job_for(stars, wrong, mask_distant=0.5, coarse_reach=None))['reductions'][0]['fit']
+        loose = fit(job_for(stars, wrong, mask_distant=2.0, coarse_reach=None))['reductions'][0]['fit']
 
         assert tight['residual_rms'] > 5.0
         assert loose['residual_rms'] < 1.0
+
+
+class TestTheCoarseStage:
+    """
+    A first solution, for a baseline the refinement cannot start from: the pairing found by a vote
+    over turns, scales and shifts on the sensor, then fitted. Each drift here leaves the refinement
+    alone more than ten degrees out, at the default mask_distant of half a degree.
+    """
+
+    DRIFTS = {
+        'turned and rescaled': dict(a0=TRUTH['a0'] - 4.5, v=TRUTH['v'] * 0.98),
+        'shifted on the sensor': dict(x0=TRUTH['x0'] + 0.1, y0=TRUTH['y0'] - 0.1),
+        # Not a rigid move on the sensor, so only part of the sky agrees at first: the passes
+        'tilted and turned': dict(epsilon=TRUTH['epsilon'] + 3, e=TRUTH['e'] + 30, a0=TRUTH['a0'] + 2),
+    }
+
+    @pytest.mark.parametrize('drift', DRIFTS)
+    def test_a_drifted_baseline_is_recovered(self, stars, drift):
+        wrong = dict(TRUTH, **self.DRIFTS[drift])
+
+        alone = fit(job_for(stars, wrong, coarse_reach=None))['reductions'][0]['fit']
+        report = fit(job_for(stars, wrong))['reductions'][0]['fit']
+
+        assert alone['residual_rms'] > 5.0
+        assert report['residual_rms'] < 1e-3
+        assert report['stars'] == len(stars)
+
+    def matcher_at(self, stars, constants):
+        job = job_for(stars, constants)
+        matcher = build_matcher(job)
+        plate = plate_from_degrees(constants)
+        matcher.update_projection(plate)
+        return matcher, plate, {**DEFAULTS, **job['options']}
+
+    def test_a_good_baseline_is_left_exactly_as_it_was(self, stars):
+        """ Not refitted to the pairs it already has: the refinement gets the same plate as without """
+        matcher, plate, options = self.matcher_at(stars, dict(TRUTH))
+        assert coarse(matcher, plate, options) is plate
+
+    def test_beyond_reach_it_keeps_the_baseline(self, stars):
+        """ Where nothing agrees, nothing is invented: the masks and the refinement see the baseline """
+        matcher, plate, options = self.matcher_at(stars, dict(TRUTH, a0=TRUTH['a0'] + 40))
+        assert coarse(matcher, plate, options) is plate
+
+    def test_the_matcher_is_left_as_it_was_found(self, stars):
+        """ Its dots all visible and its pairing its own, not the fixed one the pre-fit used """
+        matcher, plate, options = self.matcher_at(stars, dict(TRUTH, a0=TRUTH['a0'] + 3))
+        found = coarse(matcher, plate, options)
+
+        assert found is not plate
+        assert matcher.sensor_data.stars.count_visible == len(stars)
+        assert not matcher.pairing_fixed
+
+    def test_a_dot_among_many_stars_has_one_vote(self):
+        """
+        Each dot counts once for a shift, however many stars it has there: one dot with a star in
+        each of four neighbouring bins would otherwise outvote two dots that agree exactly, and the
+        search would prefer whatever puts dots in crowds -- the degenerate answer counting distinct
+        matches exists to refuse.
+        """
+        dots = np.array([[0.0, 0.0], [100.0, 0.0], [0.0, 100.0]])
+        crowd = [[5.5, 5.5], [6.5, 5.5], [5.5, 6.5], [6.5, 6.5]]
+        stars = np.array([[100.3, 0.3], [0.3, 100.3], *crowd])
+
+        score, shift = vote(dots, cKDTree(stars), stars, Transform(np.zeros(2)), reach=10, tolerance=1)
+
+        assert score == 2
+        assert shift == pytest.approx([0.3, 0.3])
 
 
 class TestTheCatalogueCanBeMaskedToNothing:

@@ -30,6 +30,8 @@ from demeteor.sensor import DotCollection, SensorData, mask_sparse
 from demeteor.matching import Matcher, NothingToPair
 from demetria.correctors import bandwidth as bandwidth_selection
 
+from .coarse import coarse
+
 JOB_FORMAT = 'amos-fit-job/1'
 RESULT_FORMAT = 'amos-fit-result/1'
 REDUCTION_FORMAT = 'amos-reduction/1'
@@ -56,10 +58,14 @@ DOCUMENT = ('x0', 'y0', 'a0', 'a', 'f', 'v', 's', 'd', 'p', 'q', 'epsilon', 'e')
 #: 'auto' means leave-one-out cross-validation over the range below, which is what a bandwidth
 #: should be chosen by; a number pins it. It used to be 0.1 and nothing else, inherited from the
 #: window's spinbox default -- a number nobody had a reason for, on a night nobody had measured.
+#: `coarse_*` are the first solution's (coarse.py): how far out the baseline may be, in degrees on
+#: the sky and of azimuth; how close a dot must land to count, degrees; how far the radial scale
+#: may have drifted, a fraction; and how many times it may go round. None for the reach skips it.
 DEFAULTS = dict(method='raw', iterations=10000, pre_iterations=0,
                 bandwidth='auto', bandwidth_min=0.005, bandwidth_max=2.0, bandwidth_steps=25,
                 mask_low=10.0, mask_distant=0.5, sigma_clip=3.0, clip_rounds=2,
-                min_stars=8)
+                min_stars=8, coarse_reach=5.0, coarse_tolerance=0.25, coarse_scale=0.03,
+                coarse_passes=4)
 
 log = logging.getLogger('demeteor')
 
@@ -216,14 +222,14 @@ def optimise(matcher: Matcher, start: BorovickaProjection, options: dict) -> Bor
     aeroplane. Without it one dot that is not a star pairs with whatever star is nearest and pulls
     the whole plate towards it -- and there is no one here to notice.
 
-    **A usable baseline is a precondition, not something this recovers from.** Twelve parameters
-    over a whole sky is too large a space to search blind, and a plate is never actually unknown --
-    a camera that has been pointed at the sky has been fitted once, and that fit is the starting
-    point. So this refines; it does not discover. Measured on synthetic dots built from a known
-    plate: started 1.5 degrees out it lands at 0.83 degrees and stays there whether given 4000
-    iterations or 20000, because the pairing is only recomputed as a side effect of a clipping
-    round, and a residual that is large but uniform clips nothing. A pre-fit before pairing
-    (`pre_iterations`) halves it and is there for a baseline one does not quite trust.
+    **This refines; it does not discover.** The pairing is the nearest star under the plate it is
+    given and stays fixed while Nelder-Mead runs, so from a plate whose nearest stars are the wrong
+    ones it lands, precisely, on the optimum of the wrong pairing. Measured on synthetic dots built
+    from a known plate: started 1.5 degrees out it lands at 0.83 degrees and stays there whether
+    given 4000 iterations or 20000, because the pairing is only recomputed as a side effect of a
+    clipping round, and a residual that is large but uniform clips nothing. Finding the pairing is
+    coarse.py's, which runs before this unless `coarse_reach` is None; a pre-fit before pairing
+    (`pre_iterations`) is the older, weaker remedy and halves it.
     tests/fitting/test_driver.py pins this so that a change to it is visible rather than a surprise.
     """
     projection = start
@@ -374,10 +380,16 @@ def fit(job: dict) -> dict:
                        f"{options['min_stars']} this job asks for; there is nothing to fit")
 
     matcher.update_projection(baseline)
+    start = baseline
+    if options['coarse_reach']:
+        # Before the masks: mask_distant judges the catalogue against the plate it is given, and
+        # against a baseline a degree out it would keep the wrong stars and drop the right ones
+        start = coarse(matcher, baseline, options)
+        matcher.update_projection(start)
     mask(matcher, options)
     matcher.update_pairing()
 
-    projection = optimise(matcher, baseline, options)
+    projection = optimise(matcher, start, options)
 
     # 'vasco' and 'vasco-ks' are the method names in the amos-reduction/1 format, which is a
     # contract with everything that reads one -- the AMOS server maps them onto its own choices by
