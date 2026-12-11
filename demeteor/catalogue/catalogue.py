@@ -104,7 +104,7 @@ class Catalogue:
         for name in self.PLANETS:
             body = get_body(name, time=time, location=location)
             sundist = body.hcrs.distance
-            phase = body.separation(sun)
+            phase = self.phase_angle(sundist, body.distance, sun.distance)
             planets.append(pd.DataFrame(
                 data=[
                     [
@@ -243,6 +243,20 @@ class Catalogue:
             self.stars.name.to_numpy(),
         ])
         return names[self.mask] if masked else names
+
+    @staticmethod
+    def phase_angle(distance_sun: u.Quantity, distance_earth: u.Quantity, sun_earth: u.Quantity) -> Angle:
+        """
+        The angle at the planet between the Sun and the observer, from the triangle's three sides.
+
+        Not the elongation -- the Sun's separation from the planet as seen from here -- which is
+        what was passed: at opposition that is 180 degrees where the phase angle is nought, and it
+        put Mars at opposition (2025-01-16) at +1.4 where it shone at -1.4, Jupiter at -1.9 for
+        -2.8, and Venus at greatest elongation at -5.5 for -4.6.
+        """
+        r, delta, big_r = (d.to_value(u.au) for d in (distance_sun, distance_earth, sun_earth))
+        cosine = (r * r + delta * delta - big_r * big_r) / (2 * r * delta)
+        return Angle(np.degrees(np.arccos(np.clip(cosine, -1, 1))), u.deg)
 
     @staticmethod
     def planet_brightness(planet: str,

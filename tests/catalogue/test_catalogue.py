@@ -67,3 +67,28 @@ class TestCatalogue:
 
     def test_altaz_is_a_skycoord(self, altaz):
         assert isinstance(altaz, SkyCoord)
+
+
+class TestPlanetBrightness:
+    """
+    Against the published magnitudes, on dates when the phase angle and the elongation -- which
+    was passed in its place -- are furthest apart: oppositions (180 degrees against nought) and a
+    greatest elongation (47 against 89). Saturn's formula ignores the phase, and is the control.
+    """
+    @pytest.mark.parametrize('name, when, published', [
+        ('Mars', '2025-01-16T00:00', -1.4),
+        ('Jupiter', '2024-12-07T00:00', -2.8),
+        ('Venus', '2025-01-10T18:00', -4.6),
+        ('Saturn', '2025-09-21T00:00', 0.6),
+    ])
+    def test_as_published(self, ago, name, when, published):
+        catalogue = Catalogue.bundled()
+        catalogue.build_planets(ago, Time(when))
+        vmag = catalogue.planets[catalogue.planets.name == name].vmag.iloc[0]
+        assert vmag == pytest.approx(published, abs=0.25)
+
+    def test_the_phase_angle_at_opposition_is_nought(self):
+        """ The triangle Sun-Earth-planet laid flat: the Sun 1 au away, the planet 1.5 au out and 0.5 from here """
+        assert Catalogue.phase_angle(1.5 * u.au, 0.5 * u.au, 1 * u.au).degree == pytest.approx(0, abs=1e-6)
+        # A right angle at the planet: the Sun-planet and Earth-planet sides 1 au each, sqrt 2 apart
+        assert Catalogue.phase_angle(1 * u.au, 1 * u.au, 2 ** 0.5 * u.au).degree == pytest.approx(90)
