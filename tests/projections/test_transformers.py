@@ -95,3 +95,32 @@ class TestSaneBiexponentialTransformer1(BaseTestTransformer):
 
 class TestSaneBiexponentialTransformer2(BaseTestTransformer):
     transformer = SaneBiexponentialTransformer(0.125, 0.12, 1.25, 0.008, 1.35)
+
+
+class TestBeyondAFold:
+    """
+    A radial function that rises and turns back -- a negative S -- reaches no radius past its top.
+    Inverting such a zenith distance gave whatever Newton was left holding after fifty iterations,
+    a negative radius here, with a warning; and raised when every element was beyond it.
+    """
+    FOLDED = BiexponentialTransformer(V=1.0, S=-0.05, D=1.5)    # tops out at u = 1.11, r = 1.73
+
+    def test_what_cannot_be_reached_is_nan(self):
+        r = self.FOLDED.invert(np.array([0.2, 0.5, 1.0, 1.3]))
+        assert np.isnan(r[3])
+        np.testing.assert_allclose(self.FOLDED(r[:3]), [0.2, 0.5, 1.0], atol=1e-9)
+
+    def test_and_the_rest_are_answered(self):
+        """ The rising branch's radius, the one nearest the axis """
+        assert self.FOLDED.invert(np.array([1.0]))[0] < 1.73
+
+    def test_all_of_it_beyond_is_nan_and_not_an_error(self):
+        assert np.isnan(self.FOLDED.invert(np.array([2.0, 3.0]))).all()
+
+    def test_no_warning_either(self, recwarn):
+        self.FOLDED.invert(np.array([0.5, 1.3]))
+        assert not [w for w in recwarn if issubclass(w.category, RuntimeWarning)]
+
+    @pytest.mark.parametrize('u', [0.5, np.array([0.5]), np.array([[0.2, 0.5], [1.0, 1.3]])])
+    def test_any_shape_in_is_that_shape_out(self, u):
+        assert np.shape(self.FOLDED.invert(u)) == np.shape(u)
