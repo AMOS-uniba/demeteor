@@ -293,6 +293,33 @@ def calibrate(matcher: Matcher) -> float | None:
     return zero_point
 
 
+def limiting_magnitude(matcher: Matcher) -> float | None:
+    """
+    The faintest star the fit measured: of the stars the plate paired, the faintest whose brightness
+    agrees with the catalogue's, after calibrate().
+
+    Of the paired stars and not of whatever the masks left in the catalogue, which was the faintest
+    star within mask_distant of any dot -- and with no mask_distant the catalogue's own limit, 6.0.
+    And of those that agree: a dot that is no star at all, an aeroplane or a hot pixel that survived
+    the clipping, pairs with whatever star is nearest, and that is often a faint one; it made the
+    limit a magnitude and more fainter than any real dot. Agreeing is within three robust standard
+    deviations of the zero point, and never less than half a magnitude.
+    """
+    stars = matcher.sensor_data.stars
+    vmag = matcher.catalogue_vmag_paired()[stars.mask]
+    if vmag.size == 0:
+        return None
+    with np.errstate(divide='ignore', invalid='ignore'):
+        offset = matcher._calibration(stars.intensities(masked=True)) - vmag
+    usable = np.isfinite(offset)
+    if not usable.any():
+        return float(np.max(vmag))
+    centre = np.median(offset[usable])
+    spread = 1.4826 * np.median(np.abs(offset[usable] - centre))
+    agree = usable & (np.abs(offset - centre) <= max(3 * spread, 0.5))
+    return float(np.max(vmag[agree]))
+
+
 def bandwidths(matcher: Matcher, options: dict) -> dict:
     """
     A bandwidth for each smoother, chosen or pinned.
@@ -332,9 +359,7 @@ def reduction(matcher: Matcher, projection: BorovickaProjection, job: dict,
     since the twelve constants are all it stores.
     """
     errors = residuals(matcher)
-    # The stars the fit used, not whatever the masks left in the catalogue: that was the faintest
-    # star within mask_distant of any dot, and with no mask_distant the catalogue's own limit, 6.0
-    magnitudes = matcher.catalogue_vmag_paired()[matcher.sensor_data.stars.mask]
+    faintest = limiting_magnitude(matcher)
 
     return {
         'format': REDUCTION_FORMAT,
@@ -359,7 +384,7 @@ def reduction(matcher: Matcher, projection: BorovickaProjection, job: dict,
             'residual_rms': float(np.degrees(matcher.rms_error(np.radians(errors))))
             if errors.size else None,
             'residual_max': float(np.max(errors)) if errors.size else None,
-            'limiting_magnitude': float(np.max(magnitudes)) if magnitudes.size else None,
+            'limiting_magnitude': faintest,
             # Magnitudes in both documents are ZP - 2.5 log10(intensity) before any smoothing
             **({'zero_point': zero_point} if zero_point is not None else {}),
         },

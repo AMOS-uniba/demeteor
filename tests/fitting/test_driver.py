@@ -331,6 +331,20 @@ class TestPhotometry:
         assert report['fit']['zero_point'] == pytest.approx(self.ZERO_POINT - 5, abs=1e-6)
         assert report['meteor'][0]['magnitude'] == pytest.approx(-2.0, abs=1e-3)
 
+    @pytest.mark.parametrize('seed', range(3))
+    def test_a_dot_that_is_no_star_does_not_set_the_limit(self, bright, seed):
+        """
+        An aeroplane or a hot pixel that survives the clipping pairs with whatever star is nearest,
+        often a faint one, and made the limit a magnitude and more fainter than any real dot
+        """
+        rng = np.random.default_rng(seed)
+        dots = [dict(dot, x=dot['x'] + rng.normal(0, 0.003), y=dot['y'] + rng.normal(0, 0.003)) for dot in bright]
+        for _ in range(5):
+            r, t = 3.5 * math.sqrt(rng.random()), rng.random() * math.tau
+            dots.append({'x': r * math.cos(t), 'y': r * math.sin(t), 'intensity': 3000.0})
+        report = fit(job_for(dots, dict(TRUTH)))['reductions'][0]['fit']
+        assert report['limiting_magnitude'] < 4.0, "every real dot is brighter than 4"
+
     def test_the_limiting_magnitude_is_the_faintest_star_paired(self, bright):
         """
         Not the faintest left in the catalogue after the masks: with no mask_distant that was the
