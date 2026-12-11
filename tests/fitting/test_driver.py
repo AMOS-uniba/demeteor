@@ -293,14 +293,20 @@ class TestTheDocument:
 
     def test_the_kernel_pass_adds_a_second_and_chooses_a_bandwidth(self, stars):
         """
-        And on this data it chooses the largest bandwidth it is offered, which is the right answer
-        and worth asserting for it: the dots were built from the plate exactly, so what is left over
-        is optimiser noise with no spatial structure at all. A smoother of no particular width is
-        the same as no smoother, and leave-one-out declines to invent a field that is not there.
+        And on white noise it chooses the largest bandwidth it is offered, which is the right answer
+        and worth asserting for it: noise has no spatial structure, a smoother of no particular width
+        is the same as no smoother, and leave-one-out declines to invent a field that is not there.
         On a real night, where the residual does have structure, it lands in the interior -- 0.047
         on the night this was written against.
+
+        Noise, seeded, about 0.06 degrees: the dots as built fit the plate to 1e-15, where the
+        leave-one-out score is flat to a percent across the grid and the choice is rounding. That
+        is how this once passed on 2.0 and then failed on 0.35 when the refraction changed.
         """
-        result = fit(job_for(stars, dict(TRUTH), method='kernel'))
+        rng = np.random.default_rng(0)
+        noisy = [dict(star, x=star['x'] + rng.normal(0, 0.002), y=star['y'] + rng.normal(0, 0.002))
+                 for star in stars]
+        result = fit(job_for(noisy, dict(TRUTH), method='kernel'))
 
         assert [d['method'] for d in result['reductions']] == ['vasco', 'vasco-ks']
         smoothed = result['reductions'][1]['fit']
