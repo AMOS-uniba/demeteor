@@ -11,6 +11,8 @@ from astropy.coordinates import EarthLocation, FK5, SkyCoord, AltAz, get_body, c
 from astropy.time import Time
 from astropy import units as u
 
+from demeteor.physics.atmosphere import AirDensity
+
 from . import constellations
 from numpy.ma.core import shape
 
@@ -173,7 +175,10 @@ class Catalogue:
         Return the catalogue in alt-az coordinates at `location` and at `time`.
         Optionally include planets.
         """
-        altaz = AltAz(location=location, obstime=time, pressure=100000 * u.pascal, obswl=550 * u.nm)
+        # Refracted for the air at the station's height, the standard atmosphere's: a fixed 1000 hPa
+        # put the stars of a camera at 4150 m (MK, some 600 hPa) 0.03 to 0.07 degrees too high
+        # between 5 and 10 degrees of altitude, against that camera's own sky
+        altaz = AltAz(location=location, obstime=time, pressure=AirDensity.isa(location.height), obswl=550 * u.nm)
         radec = self.radec(location, time, planets=planets, masked=masked)
         return radec.transform_to(altaz)
 
