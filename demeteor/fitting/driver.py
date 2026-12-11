@@ -28,6 +28,7 @@ from demeteor.catalogue import Catalogue
 from demeteor.projections import BorovickaProjection
 from demeteor.sensor import DotCollection, SensorData, mask_sparse
 from demeteor.matching import Matcher, NothingToPair
+from demeteor.photometry import LogCalibration
 from demetria.correctors import bandwidth as bandwidth_selection
 
 from .coarse import coarse
@@ -268,6 +269,30 @@ def optimise(matcher: Matcher, start: BorovickaProjection, options: dict) -> Bor
     return projection
 
 
+def calibrate(matcher: Matcher) -> float | None:
+    """
+    The photometric zero point, fitted to the stars the plate paired, and the matcher set to it.
+
+    A magnitude is ZP - 2.5 log10(intensity), and ZP is a property of the camera and the night
+    that nothing here knew: the matcher's calibration was a constant zero of 8000 counts, so every
+    magnitude the plain reduction reported was off by whatever that camera's offset happened to be
+    -- 1.6 on one MK frame. The kernel-smoothed one hid it, its correction field absorbing the
+    offset with everything else. The median, so that a dot paired to the wrong star or a saturated
+    one does not drag it. None, and the matcher left as it was, with no stars to fit it to.
+    """
+    intensities = matcher.sensor_data.stars.intensities(masked=True)
+    vmag = matcher.catalogue_vmag_paired()[matcher.sensor_data.stars.mask]
+    usable = np.isfinite(vmag) & (intensities > 0)
+    if not usable.any():
+        return None
+
+    zero_point = float(np.median(vmag[usable] + 2.5 * np.log10(intensities[usable])))
+    # LogCalibration is m = -2.5 log10(I / zero), so zero is the intensity of magnitude naught
+    matcher._calibration = LogCalibration(zero=10 ** (zero_point / 2.5))
+    log.info(f"Zero point {zero_point:.3f} mag over {np.count_nonzero(usable)} stars")
+    return zero_point
+
+
 def bandwidths(matcher: Matcher, options: dict) -> dict:
     """
     A bandwidth for each smoother, chosen or pinned.
@@ -293,7 +318,8 @@ def bandwidths(matcher: Matcher, options: dict) -> dict:
 
 
 def reduction(matcher: Matcher, projection: BorovickaProjection, job: dict,
-              *, method: str, meteor: list, smoothing: dict | None = None) -> dict:
+              *, method: str, meteor: list, smoothing: dict | None = None,
+              zero_point: float | None = None) -> dict:
     """
     One amos-reduction/1 document, which is what the server already knows how to read.
 
@@ -306,7 +332,9 @@ def reduction(matcher: Matcher, projection: BorovickaProjection, job: dict,
     since the twelve constants are all it stores.
     """
     errors = residuals(matcher)
-    magnitudes = matcher.catalogue_vmag(masked=True)
+    # The stars the fit used, not whatever the masks left in the catalogue: that was the faintest
+    # star within mask_distant of any dot, and with no mask_distant the catalogue's own limit, 6.0
+    magnitudes = matcher.catalogue_vmag_paired()[matcher.sensor_data.stars.mask]
 
     return {
         'format': REDUCTION_FORMAT,
@@ -332,6 +360,8 @@ def reduction(matcher: Matcher, projection: BorovickaProjection, job: dict,
             if errors.size else None,
             'residual_max': float(np.max(errors)) if errors.size else None,
             'limiting_magnitude': float(np.max(magnitudes)) if magnitudes.size else None,
+            # Magnitudes in both documents are ZP - 2.5 log10(intensity) before any smoothing
+            **({'zero_point': zero_point} if zero_point is not None else {}),
         },
         'meteor': meteor,
     }
@@ -390,12 +420,14 @@ def fit(job: dict) -> dict:
     matcher.update_pairing()
 
     projection = optimise(matcher, start, options)
+    matcher.update_projection(projection)
+    zero_point = calibrate(matcher)
 
     # 'vasco' and 'vasco-ks' are the method names in the amos-reduction/1 format, which is a
     # contract with everything that reads one -- the AMOS server maps them onto its own choices by
     # exactly these strings. They name the algorithm and its provenance, not the program running it,
     # and they do not change because the code moved house.
-    reductions = [reduction(matcher, projection, job, method='vasco',
+    reductions = [reduction(matcher, projection, job, method='vasco', zero_point=zero_point,
                            meteor=meteor_positions(matcher, projection, times, corrected=False))]
 
     if options['method'] == 'kernel':
@@ -408,6 +440,6 @@ def fit(job: dict) -> dict:
         reductions.append(reduction(matcher, projection, job, method='vasco-ks',
                                     meteor=meteor_positions(matcher, projection, times,
                                                             corrected=True),
-                                    smoothing=smoothing))
+                                    smoothing=smoothing, zero_point=zero_point))
 
     return {'format': RESULT_FORMAT, 'reductions': reductions}

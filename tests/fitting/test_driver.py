@@ -228,6 +228,60 @@ class TestTheTiltAmplitudeStaysInRange:
             assert tuple(cls.bounds[3]) == (-1, 1), cls.name
 
 
+class TestPhotometry:
+    """
+    The zero point fitted to the stars the plate paired, and the magnitudes reported with it: the
+    calibration was a constant, and every magnitude the plain reduction gave was off by whatever
+    that camera's offset was. Dots here are as bright as the catalogue says, on a zero point of 12.
+    """
+    ZERO_POINT = 12.0
+
+    @pytest.fixture(scope='class')
+    def bright(self, truth):
+        location = EarthLocation(WHERE['longitude'] * u.deg, WHERE['latitude'] * u.deg, WHERE['altitude'] * u.m)
+        catalogue = Catalogue.bundled()
+        altaz = catalogue.altaz(location, Time(WHEN), masked=False)
+        vmag = catalogue.vmag(location, Time(WHEN), masked=False)
+        visible = (altaz.alt.degree > 25) & (vmag < 4.0)
+        x, y = truth.invert(np.pi / 2 - altaz.alt.radian[visible], altaz.az.radian[visible])
+        inside = np.isfinite(x) & np.isfinite(y) & (np.hypot(x, y) < 6.0)
+        flux = 10 ** ((self.ZERO_POINT - vmag[visible][inside]) / 2.5)
+        return [{'x': float(a), 'y': float(b), 'intensity': float(f)}
+                for a, b, f in zip(x[inside], y[inside], flux, strict=True)]
+
+    def job(self, dots, meteor_magnitude=-2.0):
+        """ With one meteor frame in the middle of the sensor, of a known magnitude """
+        job = job_for(dots, dict(TRUTH), method='kernel', bandwidth=0.25)
+        job['meteor'] = [{'fno': 0, 'x': 0.1, 'y': 0.1, 'time': WHEN.strftime('%Y-%m-%d %H:%M:%S.%f'),
+                          'intensity': 10 ** ((self.ZERO_POINT - meteor_magnitude) / 2.5)}]
+        return job
+
+    def test_the_zero_point_is_found(self, bright):
+        report = fit(self.job(bright))['reductions'][0]['fit']
+        assert report['zero_point'] == pytest.approx(self.ZERO_POINT, abs=1e-6)
+
+    def test_the_meteor_is_as_bright_as_it_was_in_both(self, bright):
+        """ The plain reduction's as well, which reported -2.5 log10(I / 8000) whatever the camera """
+        for document in fit(self.job(bright))['reductions']:
+            assert document['meteor'][0]['magnitude'] == pytest.approx(-2.0, abs=1e-3), document['method']
+
+    def test_whatever_the_camera_s_offset(self, bright):
+        dimmer = [dict(dot, intensity=dot['intensity'] / 100) for dot in bright]
+        job = self.job(dimmer)
+        job['meteor'][0]['intensity'] /= 100
+        report = fit(job)['reductions'][0]
+        assert report['fit']['zero_point'] == pytest.approx(self.ZERO_POINT - 5, abs=1e-6)
+        assert report['meteor'][0]['magnitude'] == pytest.approx(-2.0, abs=1e-3)
+
+    def test_the_limiting_magnitude_is_the_faintest_star_paired(self, bright):
+        """
+        Not the faintest left in the catalogue after the masks: with no mask_distant that was the
+        catalogue's own limit, 6.0, whatever the dots
+        """
+        report = fit(job_for(bright, dict(TRUTH), mask_distant=None))['reductions'][0]['fit']
+        assert report['limiting_magnitude'] < 4.0
+
+
 class TestTheCatalogueCanBeMaskedToNothing:
     """
     The one way a plate too far out crashed rather than complained.
