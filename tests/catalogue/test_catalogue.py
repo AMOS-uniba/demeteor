@@ -67,3 +67,48 @@ class TestCatalogue:
 
     def test_altaz_is_a_skycoord(self, altaz):
         assert isinstance(altaz, SkyCoord)
+
+
+class TestPlanetBrightness:
+    """
+    Against the published magnitudes, on dates when the phase angle and the elongation -- which
+    was passed in its place -- are furthest apart: oppositions (180 degrees against nought) and a
+    greatest elongation (47 against 89). Saturn's formula ignores the phase, and is the control.
+    """
+    @pytest.mark.parametrize('name, when, published', [
+        ('Mars', '2025-01-16T00:00', -1.4),
+        ('Jupiter', '2024-12-07T00:00', -2.8),
+        ('Venus', '2025-01-10T18:00', -4.6),
+        ('Saturn', '2025-09-21T00:00', 0.6),
+    ])
+    def test_as_published(self, ago, name, when, published):
+        catalogue = Catalogue.bundled()
+        catalogue.build_planets(ago, Time(when))
+        vmag = catalogue.planets[catalogue.planets.name == name].vmag.iloc[0]
+        assert vmag == pytest.approx(published, abs=0.25)
+
+    def test_the_phase_angle_at_opposition_is_nought(self):
+        """ The triangle Sun-Earth-planet laid flat: the Sun 1 au away, the planet 1.5 au out and 0.5 from here """
+        assert Catalogue.phase_angle(1.5 * u.au, 0.5 * u.au, 1 * u.au).degree == pytest.approx(0, abs=1e-6)
+        # A right angle at the planet: the Sun-planet and Earth-planet sides 1 au each, sqrt 2 apart
+        assert Catalogue.phase_angle(1 * u.au, 1 * u.au, 2 ** 0.5 * u.au).degree == pytest.approx(90)
+
+
+class TestRefraction:
+    """ For the air at the station's height: a mountain's sky is refracted less than the sea's """
+    def lift(self, height):
+        """ How far refraction lifts the low stars, degrees, at a place this high """
+        where = EarthLocation(-155.48 * u.deg, 19.82 * u.deg, height)
+        when = Time('2026-10-03T13:40:41')
+        catalogue = Catalogue.bundled()
+        seen = catalogue.altaz(where, when, planets=False, masked=False)
+        vacuum = seen.transform_to(AltAz(location=where, obstime=when, pressure=0 * u.hPa))
+        low = (vacuum.alt.degree > 5) & (vacuum.alt.degree < 10)
+        return (seen.alt.degree - vacuum.alt.degree)[low]
+
+    def test_less_on_a_mountain_by_the_pressure(self):
+        ratio = (self.lift(4150 * u.m) / self.lift(0 * u.m)).mean()
+        assert ratio == pytest.approx(0.6, abs=0.03), "about 600 hPa at 4150 m against 1013 at the sea"
+
+    def test_still_there_at_sea_level(self):
+        assert self.lift(0 * u.m).min() > 0.08, "five to ten arcminutes at 5 to 10 degrees"
