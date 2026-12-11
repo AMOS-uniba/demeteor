@@ -21,7 +21,7 @@ class KoniferkaProjection(Projection):
         (None, None),  # x0
         (None, None),  # y0
         (None, None),  # a0
-        (None, None),  # A
+        (-1, 1),       # A -- TiltShifter's own range: the radius it divides by is 1 + A sin(...)
         (None, None),  # F
         (0.001, None), # V
         (None, None),  # k_1

@@ -211,6 +211,23 @@ class TestTheCoarseStage:
         assert shift == pytest.approx([0.3, 0.3])
 
 
+class TestTheTiltAmplitudeStaysInRange:
+    """
+    TiltShifter asserts -1 <= A <= 1, which is where the radius it divides by reaches zero, and the
+    optimiser was told nothing of it: its first simplex steps a nonzero constant by 5%, so a
+    baseline at A = 0.999 tried 1.049 on the first move and the fit died of an AssertionError.
+    """
+    def test_a_baseline_at_the_edge_fits(self, stars):
+        edge = dict(TRUTH, a=0.999)
+        report = fit(job_for(stars, edge, coarse_reach=None, iterations=300))['reductions'][0]
+        assert -1 <= report['projection']['a'] <= 1
+
+    def test_the_bounds_say_so(self):
+        from demeteor.projections.koniferka import KoniferkaProjection
+        for cls in (BorovickaProjection, KoniferkaProjection):
+            assert tuple(cls.bounds[3]) == (-1, 1), cls.name
+
+
 class TestTheCatalogueCanBeMaskedToNothing:
     """
     The one way a plate too far out crashed rather than complained.
