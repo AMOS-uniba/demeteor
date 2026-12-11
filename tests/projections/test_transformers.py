@@ -124,3 +124,24 @@ class TestBeyondAFold:
     @pytest.mark.parametrize('u', [0.5, np.array([0.5]), np.array([[0.2, 0.5], [1.0, 1.3]])])
     def test_any_shape_in_is_that_shape_out(self, u):
         assert np.shape(self.FOLDED.invert(u)) == np.shape(u)
+
+
+class TestTheRisingBranchOnly:
+    """
+    A function bending upwards before it turns -- S and D positive, P negative -- peaks at r = 1.918,
+    u = 2.888. Newton from nought overshot the top for every u from about 2.47 up and settled on the
+    falling side: u = 2.4686 gave r = 2.138, where the radius nearest the axis is 1.554.
+    """
+    CONVEX = BiexponentialTransformer(V=1.0, S=0.3, D=1.0, P=-0.02, Q=1.0)
+
+    def test_never_past_the_top(self):
+        u = np.linspace(0.05, 2.88, 400)
+        r = self.CONVEX.invert(u)
+        answered = np.isfinite(r)
+        assert (r[answered] < 1.918).all()
+        np.testing.assert_allclose(self.CONVEX(r[answered]), u[answered], atol=1e-9)
+        assert answered[:300].all(), "well below the top, every one answered"
+
+    def test_nothing_in_nothing_out(self):
+        assert self.CONVEX.invert(np.array([])).shape == (0,)
+        assert self.CONVEX.invert(np.empty((0, 3))).shape == (0, 3)

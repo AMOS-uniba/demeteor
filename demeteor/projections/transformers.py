@@ -24,9 +24,13 @@ class RadialTransformer(ABC):
         all. Newton then stops after its last iteration wherever it was -- a negative radius, say
         -- and scipy only warned about it, unless every element failed, when it raised. Either way
         a caller got a number that meant nothing or no numbers at all. A negative radius is no
-        answer either: a radius is a distance from the axis.
+        answer either: a radius is a distance from the axis. Nor is one on the falling side of the
+        fold: from r = 0 Newton can overshoot a function that bends upwards before it turns, and
+        land on the far root, where u is the same but the sensor is past the edge of its sky.
         """
         u = np.asarray(u, dtype=float)
+        if u.size == 0:
+            return np.empty(u.shape)
         # Two at least, so that scipy takes its array path, whatever size this is: with one element
         # it takes the scalar one, which answers in another shape. Zero's root is zero.
         flat = np.concatenate((np.ravel(u), [0.0]))
@@ -38,7 +42,9 @@ class RadialTransformer(ABC):
         except RuntimeError:
             # scipy raises when none converged, full_output or not
             return np.full(u.shape, np.nan)
-        root = np.where(converged & ~zero_der & (root >= 0), root, np.nan)
+        with np.errstate(invalid='ignore', over='ignore'):
+            rising = self.fprime(root) > 0
+        root = np.where(converged & ~zero_der & (root >= 0) & rising, root, np.nan)
         return root[:-1].reshape(u.shape)
 
 
