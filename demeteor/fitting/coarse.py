@@ -74,9 +74,14 @@ def degrees_per_mm(plate: BorovickaProjection, centre: NDArray) -> float:
     return float(np.degrees(np.mean(across)) / step)
 
 
-def sensor_stars(matcher: Matcher, plate: BorovickaProjection, count: int, above: float) -> tuple[NDArray, NDArray]:
+def sensor_stars(matcher: Matcher, plate: BorovickaProjection, count: int, above: float,
+                 near: tuple[NDArray, NDArray]) -> tuple[NDArray, NDArray]:
     """
-    The brightest `count` catalogue stars above `above` degrees, inverted onto the sensor.
+    The brightest `count` catalogue stars above `above` degrees that the plate puts on the part of
+    the sensor `near` covers -- a box, its lower and upper corners in millimetres -- inverted there.
+
+    On the sensor first, brightest second: the brightest of the whole sky are mostly elsewhere for
+    a camera that sees a fifth of it, and offered those, the vote never saw most dots' own stars.
 
     Returns their positions in millimetres and their indices into the whole catalogue, which is
     what a Matcher's pairing holds. Kept only where the plate takes them back to where they came
@@ -85,14 +90,17 @@ def sensor_stars(matcher: Matcher, plate: BorovickaProjection, count: int, above
     altaz = matcher.catalogue_altaz_np(masked=False)
     vmag = matcher.catalogue_vmag(masked=False)
     candidates = np.nonzero((altaz[:, 0] > math.radians(above)) & np.isfinite(vmag))[0]
-    candidates = candidates[np.argsort(vmag[candidates], kind='stable')][:count]
 
     z, a = math.tau / 4 - altaz[candidates, 0], altaz[candidates, 1]
     x, y = plate.invert(z, a)
     back_z, back_a = plate(x, y)
     round_trip = spherical(np.stack((math.tau / 4 - back_z, back_a), axis=1), altaz[candidates])
-    good = np.isfinite(x) & np.isfinite(y) & (round_trip < math.radians(0.01))
-    return np.stack((x[good], y[good]), axis=1), candidates[good]
+    low, high = near
+    with np.errstate(invalid='ignore'):
+        good = (np.isfinite(x) & np.isfinite(y) & (round_trip < math.radians(0.01))
+                & (x >= low[0]) & (x <= high[0]) & (y >= low[1]) & (y <= high[1]))
+    brightest = np.argsort(vmag[candidates[good]], kind='stable')[:count]
+    return np.stack((x[good][brightest], y[good][brightest]), axis=1), candidates[good][brightest]
 
 
 def symmetric_grid(half: float, step: float) -> NDArray:
@@ -180,10 +188,12 @@ def prefit(matcher: Matcher, plate: BorovickaProjection, pairing: NDArray, itera
     Nelder-Mead on the pairs found, held fixed, for the pointing constants.
 
     `pairing` is an index into the whole catalogue for each dot, -1 for a dot without one. The
-    matcher is left as it was found -- its dots unmasked as before, its pairing its own again.
+    matcher is left exactly as it was found: its dots' mask, its pairing and whether that was
+    fixed, and its projection -- which Nelder-Mead otherwise leaves at the last plate it tried.
     """
     stars = matcher.sensor_data.stars
     mask = stars.mask.copy()
+    kept = matcher.pairing.copy(), matcher.pairing_fixed, matcher.projection
     paired = pairing >= 0
     try:
         matcher.fix_pairing(True)
@@ -193,7 +203,8 @@ def prefit(matcher: Matcher, plate: BorovickaProjection, pairing: NDArray, itera
                                                      mask=POINTING, callback=None))
     finally:
         stars.mask = mask
-        matcher.fix_pairing(False)
+        matcher.pairing, fixed, matcher._projection = kept
+        matcher.fix_pairing(fixed)
 
 
 def one_pass(matcher: Matcher, plate: BorovickaProjection, options: dict,
@@ -213,7 +224,9 @@ def one_pass(matcher: Matcher, plate: BorovickaProjection, options: dict,
     tolerance = options['coarse_tolerance'] / per_mm
 
     above = max(0.0, (options['mask_low'] or 0.0) - options['coarse_reach'])
-    stars, indices = sensor_stars(matcher, plate, STARS_PER_DOT * len(dots), above)
+    # Where the dots are, and as far again as a star may have moved
+    near = dots.min(axis=0) - reach, dots.max(axis=0) + reach
+    stars, indices = sensor_stars(matcher, plate, STARS_PER_DOT * len(dots), above, near)
     if len(stars) < options['min_stars']:
         log.info(f"coarse: only {len(stars)} catalogue stars on the sensor")
         return 0, plate
@@ -223,7 +236,9 @@ def one_pass(matcher: Matcher, plate: BorovickaProjection, options: dict,
     found = pair(dots, stars, transform, tolerance)
     count = int(np.count_nonzero(found >= 0))
     unmoved = int(np.count_nonzero(pair(dots, stars, Transform(centre), tolerance) >= 0))
-    if first and count <= unmoved:
+    # By a margin: on noisy dots a transform a hair from the identity can catch one or two more by
+    # chance, and a prefit of six constants on those replaced even the true plate, a little worse
+    if first and count <= unmoved + max(3, len(dots) // 20):
         log.info(f"coarse: {unmoved} of {len(dots)} dots already agree with the plate as it is")
         return unmoved, plate
     shift = transform.shift if transform.shift is not None else np.zeros(2)

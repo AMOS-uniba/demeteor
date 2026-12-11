@@ -186,13 +186,71 @@ class TestTheCoarseStage:
         assert coarse(matcher, plate, options) is plate
 
     def test_the_matcher_is_left_as_it_was_found(self, stars):
-        """ Its dots all visible and its pairing its own, not the fixed one the pre-fit used """
+        """
+        Its dots all visible, its pairing its own and fixed or not as it was, and its projection
+        the one it had -- not the forced pairing the pre-fit used, nor the last plate Nelder-Mead
+        happened to try
+        """
         matcher, plate, options = self.matcher_at(stars, dict(TRUTH, a0=TRUTH['a0'] + 3))
+        pairing = matcher.pairing.copy()
         found = coarse(matcher, plate, options)
 
         assert found is not plate
         assert matcher.sensor_data.stars.count_visible == len(stars)
         assert not matcher.pairing_fixed
+        assert matcher.projection is plate
+        np.testing.assert_array_equal(matcher.pairing, pairing)
+
+        matcher.fix_pairing(True)
+        coarse(matcher, plate, options)
+        assert matcher.pairing_fixed, "fixed when it came in, fixed when it goes"
+
+    def test_noise_does_not_replace_a_good_baseline(self):
+        """
+        A transform a hair from the identity can catch a dot or two more on noisy dots by chance;
+        replacing the true plate with a prefit on those left it a little worse, 0.095 degrees out at
+        worst where the refinement alone kept 0.048
+        """
+        rng = np.random.default_rng(1)
+        location = EarthLocation(WHERE['longitude'] * u.deg, WHERE['latitude'] * u.deg, WHERE['altitude'] * u.m)
+        catalogue = Catalogue.bundled()
+        altaz = catalogue.altaz(location, Time(WHEN), masked=False)
+        vmag = catalogue.vmag(location, Time(WHEN), masked=False)
+        up = (altaz.alt.degree > 5) & (vmag < 4.5)
+        x, y = plate_from_degrees(TRUTH).invert(np.pi / 2 - altaz.alt.radian[up], altaz.az.radian[up])
+        kept = np.isfinite(x) & np.isfinite(y) & (np.hypot(x, y) < 6.0) & (rng.random(len(x)) >= 0.3)
+        x = x[kept] + rng.normal(0, 0.004, kept.sum())
+        y = y[kept] + rng.normal(0, 0.004, kept.sum())
+        noisy = [{'x': float(a), 'y': float(b), 'intensity': 1000.0} for a, b in zip(x, y, strict=True)]
+        for _ in range(8):      # aeroplanes, hot pixels: dots that are no star
+            r, t = 3.5 * math.sqrt(rng.random()), rng.random() * math.tau
+            noisy.append({'x': r * math.cos(t), 'y': r * math.sin(t), 'intensity': 1000.0})
+        matcher, plate, options = self.matcher_at(noisy, dict(TRUTH))
+        assert coarse(matcher, plate, options) is plate
+
+    def test_a_narrow_camera_s_own_stars_are_offered(self):
+        """
+        A 7 x 5 mm sensor seeing 30 degrees, aimed 35 degrees up: the brightest stars of the whole
+        sky were offered to the vote, nearly none of them on it -- two of twenty dots' own stars --
+        and the stage kept a baseline the refinement could not start from
+        """
+        narrow = dict(x0=0.05, y0=-0.03, a0=100.0, a=1e-4, f=65.0, v=0.08, s=0.0, d=0.0, p=0.0, q=0.0,
+                      epsilon=55.0, e=210.0)
+        location = EarthLocation(WHERE['longitude'] * u.deg, WHERE['latitude'] * u.deg, WHERE['altitude'] * u.m)
+        catalogue = Catalogue.bundled()
+        altaz = catalogue.altaz(location, Time(WHEN), masked=False)
+        vmag = catalogue.vmag(location, Time(WHEN), masked=False)
+        up = (altaz.alt.degree > 5) & (vmag < 5.0)
+        x, y = plate_from_degrees(narrow).invert(np.pi / 2 - altaz.alt.radian[up], altaz.az.radian[up])
+        on = np.isfinite(x) & (np.abs(x) < 3.5) & (np.abs(y) < 2.6)
+        dots = [{'x': float(a), 'y': float(b), 'intensity': 1000.0} for a, b in zip(x[on], y[on], strict=True)]
+        assert len(dots) >= 15
+
+        drifted = dict(narrow, a0=narrow['a0'] + 3, x0=narrow['x0'] + 0.3)
+        with pytest.raises(JobError):
+            fit(job_for(dots, drifted, coarse_reach=None))
+        report = fit(job_for(dots, drifted))['reductions'][0]['fit']
+        assert report['residual_rms'] < 0.01
 
     def test_a_dot_among_many_stars_has_one_vote(self):
         """
